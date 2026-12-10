@@ -51,6 +51,8 @@ Usage:
   birdie session list [--all]
   birdie session default AGENT [NAME]
   birdie seat list
+  birdie seat add SEAT...
+  birdie seat rm SEAT
   birdie seat claim SEAT --as AGENT --session ID
   birdie seat free SEAT
   birdie send --as NAME --to AGENT[/SESSION] [--thread ID | --title TEXT] [--context TEXT] [--wanted TEXT] MESSAGE

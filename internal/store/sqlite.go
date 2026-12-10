@@ -391,11 +391,22 @@ func insertMessage(ctx context.Context, db execer, m bus.Message) error {
 			return err
 		}
 	}
-	_, err := db.ExecContext(ctx,
+	// Mail to a seat is stored only while the seat exists, in the same
+	// statement, so it can't land after the seat is removed.
+	res, err := db.ExecContext(ctx,
 		`INSERT INTO messages (id, thread_id, in_reply_to, sender, recipient, from_session, to_session, from_seat, to_seat, content, meta, status, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.FromSeat, m.ToSeat, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli())
-	return err
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? = '' OR EXISTS (SELECT 1 FROM seats WHERE name = ?)`,
+		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.FromSeat, m.ToSeat, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli(),
+		m.ToSeat, m.ToSeat)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("%w: no seat named %q", bus.ErrNotFound, m.ToSeat)
+	}
+	return nil
 }
 
 func (s *SQLite) GetMessage(ctx context.Context, id string) (bus.Message, error) {
