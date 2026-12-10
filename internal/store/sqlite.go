@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	last_seen INTEGER NOT NULL,
 	PRIMARY KEY (agent, id)
 );
+CREATE TABLE IF NOT EXISTS seats (
+	name       TEXT PRIMARY KEY,
+	agent      TEXT NOT NULL DEFAULT '',
+	session    TEXT NOT NULL DEFAULT '',
+	claimed_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // columns added to existing databases, oldest first.
@@ -80,10 +86,13 @@ var addedColumns = []struct{ table, column, def string }{
 	{"sessions", "branch", "TEXT NOT NULL DEFAULT ''"},
 	{"sessions", "state", "TEXT NOT NULL DEFAULT ''"},
 	{"sessions", "ended_at", "INTEGER NOT NULL DEFAULT 0"},
+	// from_seat and to_seat route a message by seat; see bus.Seat.
+	{"messages", "from_seat", "TEXT NOT NULL DEFAULT ''"},
+	{"messages", "to_seat", "TEXT NOT NULL DEFAULT ''"},
 }
 
 const (
-	msgCols     = `m.id, m.thread_id, m.in_reply_to, m.sender, m.recipient, m.from_session, m.to_session, m.content, m.meta, m.status, m.attempts, m.created_at`
+	msgCols     = `m.id, m.thread_id, m.in_reply_to, m.sender, m.recipient, m.from_session, m.to_session, m.content, m.meta, m.status, m.attempts, m.created_at, m.from_seat, m.to_seat`
 	agentCols   = `a.name, a.token_hash, a.delivery, a.config, a.created_at`
 	sessionCols = `agent, id, name, cwd, branch, tier, state, active_at, last_seen, ended_at`
 	// trackCols follow msgCols for the delivery details birdie's own commands show.
@@ -110,6 +119,12 @@ func Open(path string) (*SQLite, error) {
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
 	if err := addColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate %s: %w", path, err)
+	}
+	// After addColumns, which gives older databases the column. It lets a
+	// session's inbox find its seat's mail without reading every message.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS messages_seat ON messages(to_seat, status, seq)`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
@@ -249,7 +264,7 @@ func scanMessage(r scanner) (bus.Message, error) {
 	var m bus.Message
 	var meta string
 	var created int64
-	if err := r.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created); err != nil {
+	if err := r.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created, &m.FromSeat, &m.ToSeat); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return m, bus.ErrNotFound
 		}
@@ -289,10 +304,20 @@ func (s *SQLite) CreateAgent(ctx context.Context, a bus.Agent) error {
 	if a.Config == nil {
 		cfg = []byte("{}")
 	}
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO agents (name, token_hash, delivery, config, created_at) VALUES (?, ?, ?, ?, ?)`,
-		a.Name, a.TokenHash, a.Delivery, string(cfg), a.CreatedAt.UnixMilli())
-	return err
+	// Agents and seats share one set of names, so an address is never both.
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO agents (name, token_hash, delivery, config, created_at)
+		 SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM seats WHERE name = ?)`,
+		a.Name, a.TokenHash, a.Delivery, string(cfg), a.CreatedAt.UnixMilli(), a.Name)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("%w: %q is a seat's name", bus.ErrInvalid, a.Name)
+	}
+	return nil
 }
 
 func (s *SQLite) DeleteAgent(ctx context.Context, name string) error {
@@ -367,9 +392,9 @@ func insertMessage(ctx context.Context, db execer, m bus.Message) error {
 		}
 	}
 	_, err := db.ExecContext(ctx,
-		`INSERT INTO messages (id, thread_id, in_reply_to, sender, recipient, from_session, to_session, content, meta, status, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli())
+		`INSERT INTO messages (id, thread_id, in_reply_to, sender, recipient, from_session, to_session, from_seat, to_seat, content, meta, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.FromSeat, m.ToSeat, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli())
 	return err
 }
 
@@ -377,11 +402,11 @@ func (s *SQLite) GetMessage(ctx context.Context, id string) (bus.Message, error)
 	return scanMessage(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.id = ?`, id))
 }
 
-func (s *SQLite) ThreadAccess(ctx context.Context, threadID, agent string) (bool, bool, error) {
+func (s *SQLite) ThreadAccess(ctx context.Context, threadID, agent, seat string) (bool, bool, error) {
 	var total, mine int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(sender = ? OR recipient = ?), 0) FROM messages WHERE thread_id = ?`,
-		agent, agent, threadID).Scan(&total, &mine)
+		`SELECT COUNT(*), COALESCE(SUM(sender = ? OR recipient = ? OR (? != '' AND (from_seat = ? OR to_seat = ?))), 0) FROM messages WHERE thread_id = ?`,
+		agent, agent, seat, seat, seat, threadID).Scan(&total, &mine)
 	return total > 0, mine > 0, err
 }
 
@@ -420,24 +445,32 @@ func (s *SQLite) ThreadSessions(ctx context.Context, threadID, agent string) ([]
 // including those from before agent joined and between other members, once
 // agent has sent or received one there. birdie's notices to other members
 // about their own deliveries are left out. Nothing, for anyone else.
-func (s *SQLite) Thread(ctx context.Context, threadID, agent string) ([]bus.Message, error) {
+func (s *SQLite) Thread(ctx context.Context, threadID, agent, seat string) ([]bus.Message, error) {
 	return collectMessages(s.db.QueryContext(ctx,
 		`SELECT `+msgCols+` FROM messages m WHERE m.thread_id = ?
-			AND EXISTS (SELECT 1 FROM messages x WHERE x.thread_id = m.thread_id AND (x.sender = ? OR x.recipient = ?))
+			AND EXISTS (SELECT 1 FROM messages x WHERE x.thread_id = m.thread_id
+				AND (x.sender = ? OR x.recipient = ? OR (? != '' AND (x.from_seat = ? OR x.to_seat = ?))))
 			AND (m.sender NOT IN (?, ?) OR m.recipient = ?)
 		ORDER BY m.seq`,
-		threadID, agent, agent, bus.SystemSender, bus.LegacySystemSender, agent))
+		threadID, agent, agent, seat, seat, seat, bus.SystemSender, bus.LegacySystemSender, agent))
 }
 
 // inboxWhere is the condition for messages a ClaimFilter may take. It uses the
 // messages alias m.
 func inboxWhere(f bus.ClaimFilter, now time.Time) (string, []any) {
-	q := ` m.recipient = ? AND (m.status = 'queued' OR (m.status = 'claimed' AND m.lease_until > 0 AND m.lease_until <= ?))`
-	args := []any{f.Agent, now.UnixMilli()}
+	q := ` (m.status = 'queued' OR (m.status = 'claimed' AND m.lease_until > 0 AND m.lease_until <= ?))`
+	args := []any{now.UnixMilli()}
 	if f.Thread != "" {
 		q += ` AND m.thread_id = ?`
 		args = append(args, f.Thread)
 	}
+	// Mail to a seat goes to the session holding the seat when it is taken,
+	// and to nobody else: not the agent's default, not a former holder, and
+	// not a receiver that names no session.
+	// The + keeps SQLite on messages_inbox for this half: to_seat = '' holds
+	// for nearly every message, so messages_seat would read them all.
+	q += ` AND ((m.recipient = ? AND +m.to_seat = ''`
+	args = append(args, f.Agent)
 	if f.Session != "" {
 		if f.Unpinned {
 			// Mail for a session that has gone falls to this one too.
@@ -449,6 +482,12 @@ func inboxWhere(f bus.ClaimFilter, now time.Time) (string, []any) {
 			args = append(args, f.Session)
 		}
 	}
+	q += `)`
+	if f.Session != "" {
+		q += ` OR m.to_seat IN (SELECT name FROM seats WHERE agent = ? AND session = ?)`
+		args = append(args, f.Agent, f.Session)
+	}
+	q += `)`
 	return q, args
 }
 
@@ -466,11 +505,17 @@ func (s *SQLite) ClaimInbox(ctx context.Context, f bus.ClaimFilter, now time.Tim
 		return msgs, err
 	}
 	for i := range msgs {
+		msgs[i].To = f.Agent
+		if msgs[i].ToSeat != "" {
+			msgs[i].ToSession = f.Session
+		}
 		if f.LeaseUntil.IsZero() {
-			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'delivered', delivered_at = ?, taken_by = ? WHERE id = ?`, now.UnixMilli(), f.Session, msgs[i].ID)
+			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'delivered', delivered_at = ?, taken_by = ?, recipient = ?,
+				to_session = CASE WHEN to_seat = '' THEN to_session ELSE ? END WHERE id = ?`, now.UnixMilli(), f.Session, f.Agent, f.Session, msgs[i].ID)
 			msgs[i].Status = bus.StatusDelivered
 		} else {
-			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'claimed', lease_until = ?, taken_by = ? WHERE id = ?`, f.LeaseUntil.UnixMilli(), f.Session, msgs[i].ID)
+			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'claimed', lease_until = ?, taken_by = ?, recipient = ?,
+				to_session = CASE WHEN to_seat = '' THEN to_session ELSE ? END WHERE id = ?`, f.LeaseUntil.UnixMilli(), f.Session, f.Agent, f.Session, msgs[i].ID)
 			msgs[i].Status = bus.StatusClaimed
 		}
 		if err != nil {
@@ -509,7 +554,7 @@ func (s *SQLite) DueOutbound(ctx context.Context, now time.Time, limit int) ([]b
 		var meta, cfg string
 		var mCreated, aCreated int64
 		m, a := &o.Message, &o.Agent
-		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &mCreated,
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &mCreated, &m.FromSeat, &m.ToSeat,
 			&a.Name, &a.TokenHash, &a.Delivery, &cfg, &aCreated); err != nil {
 			return nil, err
 		}
@@ -553,10 +598,19 @@ func (s *SQLite) Settle(ctx context.Context, id, agent string, ok bool, at time.
 	return n > 0, err
 }
 
-func (s *SQLite) MarkReplied(ctx context.Context, id, agent string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE messages SET status = 'replied', lease_until = 0,
-		delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND recipient = ? AND status != 'failed'`, time.Now().UnixMilli(), id, agent)
-	return err
+func (s *SQLite) MarkReplied(ctx context.Context, id, agent, seat string) (bool, error) {
+	// A seat's holder answers for the seat, whether or not it took the
+	// message itself; it becomes the message's recipient if none was yet.
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET status = 'replied', lease_until = 0,
+		delivered_at = COALESCE(delivered_at, ?),
+		recipient = CASE WHEN ? != '' AND to_seat = ? THEN ? ELSE recipient END
+		WHERE id = ? AND status != 'failed' AND (recipient = ? OR (? != '' AND to_seat = ?))`,
+		time.Now().UnixMilli(), seat, seat, agent, id, agent, seat, seat)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *SQLite) ReleaseOutbound(ctx context.Context) error {
@@ -736,7 +790,7 @@ func collectTracked(rows *sql.Rows, err error) ([]Tracked, error) {
 		var meta string
 		var created, delivered, errorAt, next int64
 		m := &t.Message
-		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created,
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created, &m.FromSeat, &m.ToSeat,
 			&delivered, &t.TakenBy, &t.Error, &errorAt, &next); err != nil {
 			return nil, err
 		}

@@ -54,7 +54,13 @@ func TitleFrom(content string) string {
 
 // ThreadInfo returns the thread's record, for a member of it.
 func (b *Bus) ThreadInfo(ctx context.Context, threadID, agent string) (Thread, error) {
-	exists, member, err := b.store.ThreadAccess(ctx, threadID, agent)
+	return b.ThreadInfoFor(ctx, threadID, agent, "")
+}
+
+// ThreadInfoFor is ThreadInfo for one session, which the seat it holds makes
+// a member of the seat's threads.
+func (b *Bus) ThreadInfoFor(ctx context.Context, threadID, agent, session string) (Thread, error) {
+	exists, member, err := b.threadAccess(ctx, threadID, agent, session)
 	if err != nil {
 		return Thread{}, err
 	}
@@ -66,11 +72,17 @@ func (b *Bus) ThreadInfo(ctx context.Context, threadID, agent string) (Thread, e
 
 // RenameThread gives a thread a new title. Any member may.
 func (b *Bus) RenameThread(ctx context.Context, threadID, agent, title string) (Thread, error) {
+	return b.RenameThreadFor(ctx, threadID, agent, "", title)
+}
+
+// RenameThreadFor is RenameThread for one session, which the seat it holds
+// makes a member of the seat's threads.
+func (b *Bus) RenameThreadFor(ctx context.Context, threadID, agent, session, title string) (Thread, error) {
 	title = CleanTitle(title, MaxTitleRunes)
 	if title == "" {
 		return Thread{}, fmt.Errorf("%w: a title needs some words", ErrInvalid)
 	}
-	exists, member, err := b.store.ThreadAccess(ctx, threadID, agent)
+	exists, member, err := b.threadAccess(ctx, threadID, agent, session)
 	if err != nil {
 		return Thread{}, err
 	}
@@ -103,4 +115,13 @@ func (b *Bus) withTitles(ctx context.Context, msgs []Message) []Message {
 		msgs[i].ThreadTitle = titles[msgs[i].ThreadID]
 	}
 	return msgs
+}
+
+// threadAccess is the store's ThreadAccess for the seat the session holds.
+func (b *Bus) threadAccess(ctx context.Context, threadID, agent, session string) (bool, bool, error) {
+	seat, err := b.store.SeatOf(ctx, agent, session)
+	if err != nil {
+		return false, false, err
+	}
+	return b.store.ThreadAccess(ctx, threadID, agent, seat)
 }

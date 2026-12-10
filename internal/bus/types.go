@@ -16,6 +16,8 @@ var (
 	ErrUnauthorized = errors.New("unauthorized")
 	ErrForbidden    = errors.New("forbidden")
 	ErrInvalid      = errors.New("invalid request")
+	// ErrConflict means someone else holds what was asked for.
+	ErrConflict = errors.New("conflict")
 	// ErrLoop refuses a message because two agents look stuck in a loop.
 	ErrLoop = errors.New("too many messages")
 	// ErrAccepted is returned by a Deliverer that has taken the message and
@@ -159,6 +161,23 @@ func (s Session) StoppedAt() time.Time {
 	return s.LastSeen
 }
 
+// Seat is a standing role, such as night-shift-mm, that one session at a time
+// holds. Messages sent to the seat's name reach whichever session holds it, in
+// whatever agent, so senders never need to know which harness that is.
+type Seat struct {
+	Name string `json:"name"`
+	// Agent and Session are the holder, or the last holder once it stopped.
+	Agent   string `json:"agent,omitempty"`
+	Session string `json:"session,omitempty"`
+	// SessionName is the holder's session name, for people.
+	SessionName string    `json:"session_name,omitempty"`
+	ClaimedAt   time.Time `json:"claimed_at"`
+	// Held reports whether a running session holds the seat now.
+	Held bool `json:"held"`
+	// Waiting counts messages for the seat that no session has taken yet.
+	Waiting int `json:"waiting,omitempty"`
+}
+
 // SessionInput is what a session reports about itself.
 type SessionInput struct {
 	Name     string    `json:"name,omitempty"`
@@ -179,12 +198,17 @@ type Message struct {
 	To          string `json:"to"`
 	// FromSession and ToSession pin the message to sessions of those agents.
 	// An empty ToSession means whichever session takes new conversations.
-	FromSession string            `json:"from_session,omitempty"`
-	ToSession   string            `json:"to_session,omitempty"`
-	Content     string            `json:"content"`
-	Meta        map[string]string `json:"meta,omitempty"`
-	Status      string            `json:"status"`
-	CreatedAt   time.Time         `json:"created_at"`
+	FromSession string `json:"from_session,omitempty"`
+	ToSession   string `json:"to_session,omitempty"`
+	// FromSeat is the seat the sending session held when it sent. ToSeat is
+	// the seat the message was sent to: whichever session holds that seat
+	// takes it, and while none does it waits. Answers go back by seat.
+	FromSeat  string            `json:"from_seat,omitempty"`
+	ToSeat    string            `json:"to_seat,omitempty"`
+	Content   string            `json:"content"`
+	Meta      map[string]string `json:"meta,omitempty"`
+	Status    string            `json:"status"`
+	CreatedAt time.Time         `json:"created_at"`
 	// Note says when the recipient will see the message. Only set on the
 	// result of a send.
 	Note string `json:"note,omitempty"`
@@ -246,10 +270,12 @@ type Store interface {
 	GetMessage(ctx context.Context, id string) (Message, error)
 	// ThreadAccess reports whether the thread has any messages and whether
 	// agent sent or received one of them.
-	ThreadAccess(ctx context.Context, threadID, agent string) (exists, member bool, err error)
+	// A non-empty seat counts as a member wherever a message went to or came
+	// from that seat.
+	ThreadAccess(ctx context.Context, threadID, agent, seat string) (exists, member bool, err error)
 	// Thread returns every message in the thread once agent is in it, and
 	// none before.
-	Thread(ctx context.Context, threadID, agent string) ([]Message, error)
+	Thread(ctx context.Context, threadID, agent, seat string) ([]Message, error)
 	// SendMessage stores m, and t if m's thread has no record yet, together:
 	// both or neither.
 	SendMessage(ctx context.Context, m Message, t Thread) error
@@ -271,6 +297,9 @@ type Store interface {
 	CountInbox(ctx context.Context, f ClaimFilter, now time.Time) (int, error)
 	// CountSent counts messages from one agent to another since a time.
 	CountSent(ctx context.Context, from, to string, since time.Time) (int, error)
+	// CountSentToSeat counts messages from one session of an agent to a seat
+	// since a time.
+	CountSentToSeat(ctx context.Context, from, fromSession, seat string, since time.Time) (int, error)
 
 	DueOutbound(ctx context.Context, now time.Time, limit int) ([]Outbound, error)
 	MarkDelivered(ctx context.Context, id string, at time.Time) error
@@ -280,8 +309,10 @@ type Store interface {
 	// Settle moves a claimed message addressed to agent to delivered (ok) or
 	// back to queued. It reports whether anything changed.
 	Settle(ctx context.Context, id, agent string, ok bool, at time.Time) (bool, error)
-	// MarkReplied records that agent answered the message.
-	MarkReplied(ctx context.Context, id, agent string) error
+	// MarkReplied records that agent answered the message: as its
+	// recipient, or, with seat set, as the holder of the seat it went to. It
+	// reports whether anything changed.
+	MarkReplied(ctx context.Context, id, agent, seat string) (bool, error)
 	// ReleaseOutbound requeues work Deliverers had in progress when the bus
 	// stopped.
 	ReleaseOutbound(ctx context.Context) error
@@ -297,6 +328,21 @@ type Store interface {
 	// RecentSessions returns the agent's sessions seen since a time, running
 	// or not.
 	RecentSessions(ctx context.Context, agent string, since time.Time) ([]Session, error)
+
+	// ClaimSeat makes session of agent the seat's holder, unless another
+	// session that has reported since liveSince holds it (ErrConflict) or an
+	// agent has the name (ErrInvalid). The session gives up any other seat
+	// it held.
+	ClaimSeat(ctx context.Context, name, agent, session string, liveSince, now time.Time) error
+	// ReleaseSeat frees the seat if session of agent holds it; with agent
+	// empty it frees it whoever holds it. It reports whether it did.
+	ReleaseSeat(ctx context.Context, name, agent, session string) (bool, error)
+	// GetSeat returns the seat with its holder's state, or ErrNotFound.
+	GetSeat(ctx context.Context, name string, liveSince time.Time) (Seat, error)
+	// SeatOf is the seat session of agent holds, or "".
+	SeatOf(ctx context.Context, agent, session string) (string, error)
+	// ListSeats returns every seat by name.
+	ListSeats(ctx context.Context, liveSince time.Time) ([]Seat, error)
 
 	Close() error
 }

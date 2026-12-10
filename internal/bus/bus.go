@@ -243,6 +243,12 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 	thread := in.ThreadID
 	var pinned string // the session the thread says should get this
 	var parent Message
+	// The seat the sending session holds: it speaks for the seat, so it may
+	// carry on the seat's conversations from before it took it.
+	fromSeat, err := b.store.SeatOf(ctx, from, in.FromSession)
+	if err != nil {
+		return Message{}, err
+	}
 	if in.InReplyTo != "" {
 		var err error
 		parent, err = b.store.GetMessage(ctx, in.InReplyTo)
@@ -251,23 +257,36 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 		} else if err != nil {
 			return Message{}, err
 		}
-		if parent.From != from && parent.To != from {
+		bySeat := fromSeat != "" && (fromSeat == parent.FromSeat || fromSeat == parent.ToSeat)
+		if parent.From != from && parent.To != from && !bySeat {
 			return Message{}, fmt.Errorf("%w: not a participant in message %q", ErrForbidden, in.InReplyTo)
 		}
 		if thread != "" && thread != parent.ThreadID {
 			return Message{}, fmt.Errorf("%w: thread_id does not match in_reply_to", ErrInvalid)
 		}
 		thread = parent.ThreadID
-		if in.To == "" {
-			in.To = parent.From
-			if parent.From == from {
-				in.To = parent.To
-			}
-		}
 		// An answer goes back to the session that asked. Writing again to
 		// whoever a message went to reaches the session it was addressed to,
-		// or, sent to the default, the session that took it.
-		if in.To == parent.From {
+		// or, sent to the default, the session that took it. A conversation
+		// with a seat stays with the seat, whoever holds it now.
+		toAsker := !senderSide(parent, from, in.FromSession, fromSeat)
+		if in.To == "" {
+			switch {
+			case toAsker && parent.FromSeat != "":
+				in.To = parent.FromSeat
+			case toAsker:
+				in.To, pinned = parent.From, parent.FromSession
+			case parent.ToSeat != "":
+				in.To = parent.ToSeat
+			default:
+				in.To, pinned = parent.To, parent.ToSession
+				if pinned == "" {
+					if pinned, err = b.store.TakenBy(ctx, parent.ID); err != nil {
+						return Message{}, err
+					}
+				}
+			}
+		} else if in.To == parent.From {
 			pinned = parent.FromSession
 		} else if in.To == parent.To {
 			pinned = parent.ToSession
@@ -278,7 +297,7 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 			}
 		}
 	} else if thread != "" {
-		exists, member, err := b.store.ThreadAccess(ctx, thread, from)
+		exists, member, err := b.store.ThreadAccess(ctx, thread, from, fromSeat)
 		if err != nil {
 			return Message{}, err
 		}
@@ -300,12 +319,24 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 		return Message{}, fmt.Errorf("%w: can't reach %q: birdie only connects agents on this machine for now", ErrInvalid, in.To)
 	}
 	to, err := b.store.GetAgent(ctx, addr.Agent)
-	if errors.Is(err, ErrNotFound) {
+	// A name that isn't an agent's may be a seat's. The message names only
+	// the seat: whichever session holds it when the message is taken gets
+	// it, so a claim or a holder stopping never leaves it behind.
+	var seat Seat
+	if errors.Is(err, ErrNotFound) && addr.Session == "" {
+		seat, err = b.store.GetSeat(ctx, addr.Agent, time.Now().Add(-SessionTTL))
+		if errors.Is(err, ErrNotFound) {
+			return Message{}, fmt.Errorf("%w: no agent or seat named %q", ErrNotFound, addr.Agent)
+		} else if err != nil {
+			return Message{}, err
+		}
+		to = Agent{}
+	} else if errors.Is(err, ErrNotFound) {
 		return Message{}, fmt.Errorf("%w: unknown agent %q", ErrNotFound, addr.Agent)
 	} else if err != nil {
 		return Message{}, err
 	}
-	if err := b.admit(ctx, from, to.Name); err != nil {
+	if err := b.admit(ctx, from, in.FromSession, to.Name, seat.Name); err != nil {
 		return Message{}, err
 	}
 	// In a thread already going, it goes to a session of that agent taking
@@ -313,7 +344,9 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 	// recent one still running, else the most recent one, whose mail falls to
 	// the default while it's gone.
 	// An answer whose session has closed does the same.
-	if addr.Session == "" && thread != "" {
+	if seat.Name != "" {
+		pinned = ""
+	} else if addr.Session == "" && thread != "" {
 		if pinned, err = b.threadSession(ctx, thread, to.Name, pinned); err != nil {
 			return Message{}, err
 		}
@@ -344,6 +377,8 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 		To:          to.Name,
 		FromSession: in.FromSession,
 		ToSession:   toSession,
+		FromSeat:    fromSeat,
+		ToSeat:      seat.Name,
 		Content:     in.Content,
 		Meta:        in.Meta,
 		Status:      StatusQueued,
@@ -354,11 +389,18 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 	}
 	b.emitMessage(StatusQueued, m, "", "")
 	if parent.ID != "" {
-		if err := b.store.MarkReplied(ctx, parent.ID, from); err != nil {
+		if changed, err := b.store.MarkReplied(ctx, parent.ID, from, fromSeat); err != nil {
 			b.log.Error("mark replied", "id", parent.ID, "err", err)
-		} else if parent.To == from && parent.Status != StatusFailed {
+		} else if changed {
 			b.emitMessage(StatusReplied, parent, "", "")
 		}
+	}
+	if seat.Name != "" {
+		m.Note = b.seatNote(ctx, seat)
+		if seat.Held {
+			b.notify(seat.Agent)
+		}
+		return b.withTitles(ctx, []Message{m})[0], nil
 	}
 	m.Note = b.deliveryNote(ctx, to, m)
 	if to.Delivery == DeliveryPull {
@@ -488,7 +530,7 @@ func (b *Bus) Notice(ctx context.Context, m Message, kind, text string) error {
 	if IsSystemSender(m.From) {
 		return nil
 	}
-	if msgs, err := b.store.Thread(ctx, m.ThreadID, m.From); err == nil {
+	if msgs, err := b.store.Thread(ctx, m.ThreadID, m.From, ""); err == nil {
 		for _, old := range msgs {
 			if IsSystemSender(old.From) && old.To == m.From && old.Meta[noticeKey] == kind {
 				return nil
@@ -522,7 +564,11 @@ func (b *Bus) Notice(ctx context.Context, m Message, kind, text string) error {
 
 // admit decides whether from may message to right now. Rules about who may
 // reach whom belong here, including any later ones for other machines.
-func (b *Bus) admit(ctx context.Context, from, to string) error {
+//
+// Messages to a seat are counted from the sending session to the seat: many
+// sessions of one agent, such as Claude Code windows, hold different seats,
+// and counting agent to agent would add all their traffic together.
+func (b *Bus) admit(ctx context.Context, from, fromSession, to, seat string) error {
 	limit := b.LoopLimit
 	if limit == 0 {
 		limit = DefaultLoopLimit
@@ -530,7 +576,15 @@ func (b *Bus) admit(ctx context.Context, from, to string) error {
 	if limit < 0 {
 		return nil
 	}
-	n, err := b.store.CountSent(ctx, from, to, time.Now().Add(-LoopWindow))
+	since := time.Now().Add(-LoopWindow)
+	var n int
+	var err error
+	if seat != "" {
+		n, err = b.store.CountSentToSeat(ctx, from, fromSession, seat, since)
+		to = "seat " + seat
+	} else {
+		n, err = b.store.CountSent(ctx, from, to, since)
+	}
 	if err != nil {
 		return err
 	}
@@ -651,7 +705,17 @@ func (b *Bus) deliveryNote(ctx context.Context, to Agent, m Message) string {
 }
 
 func (b *Bus) Thread(ctx context.Context, threadID, agent string) ([]Message, error) {
-	msgs, err := b.store.Thread(ctx, threadID, agent)
+	return b.ThreadFor(ctx, threadID, agent, "")
+}
+
+// ThreadFor is Thread for one session: the seat it holds also makes it a
+// member of the seat's threads, from before it took the seat too.
+func (b *Bus) ThreadFor(ctx context.Context, threadID, agent, session string) ([]Message, error) {
+	seat, err := b.store.SeatOf(ctx, agent, session)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := b.store.Thread(ctx, threadID, agent, seat)
 	if err != nil {
 		return nil, err
 	}

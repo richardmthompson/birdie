@@ -51,7 +51,7 @@ func (s *SQLite) RecentThreads(ctx context.Context, limit int) ([]ThreadSummary,
 		var created, delivered, errorAt, next int64
 		m := &ts.Last.Message
 		if err := rows.Scan(&ts.ID, &ts.Count, &problem, &senders, &recipients,
-			&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created,
+			&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created, &m.FromSeat, &m.ToSeat,
 			&delivered, &ts.Last.TakenBy, &ts.Last.Error, &errorAt, &next); err != nil {
 			return nil, err
 		}

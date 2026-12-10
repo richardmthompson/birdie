@@ -123,7 +123,7 @@ func TestToolsRoundTrip(t *testing.T) {
 	s, cursor := setup(t, false)
 
 	tools := s.call("tools/list", map[string]any{})["tools"].([]any)
-	if len(tools) != 6 {
+	if len(tools) != 8 {
 		t.Fatalf("got %d tools", len(tools))
 	}
 
