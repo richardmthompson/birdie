@@ -50,6 +50,9 @@ Usage:
   birdie agent prompt grok-bot [--save] [--url URL]
   birdie session list [--all]
   birdie session default AGENT [NAME]
+  birdie seat list
+  birdie seat claim SEAT --as AGENT --session ID
+  birdie seat free SEAT
   birdie send --as NAME --to AGENT[/SESSION] [--thread ID | --title TEXT] [--context TEXT] [--wanted TEXT] MESSAGE
   birdie reply --as NAME MSG_ID MESSAGE
   birdie inbox --as NAME [--wait 30s] [--thread ID]
@@ -95,6 +98,8 @@ func main() {
 		err = serviceCmd(ctx, args)
 	case "agent":
 		err = agentCmd(ctx, args)
+	case "seat":
+		err = seat(ctx, args)
 	case "session":
 		err = session(ctx, args)
 	case "hook":
@@ -585,4 +590,18 @@ func createAgent(ctx context.Context, st *store.SQLite, a bus.Agent) error {
 		return err
 	}
 	return nil
+}
+
+// seat lists seats, claims one for a session, or frees a stuck one.
+func seat(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "claim" {
+		return seatClaim(ctx, args[1:])
+	}
+	st, err := store.Open(defaultDB())
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	b := bus.New(st, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	return seatCmd(ctx, b, os.Stdout, args)
 }

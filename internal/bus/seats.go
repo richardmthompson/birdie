@@ -1,0 +1,83 @@
+package bus
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ClaimSeat makes the session the seat's holder. It fails with ErrConflict
+// while another running session holds it. A seat can't share a name with an
+// agent, so an address is never both. Messages waiting for the seat move to
+// the session.
+func (b *Bus) ClaimSeat(ctx context.Context, agent, session, name string) (Seat, error) {
+	if !ValidName(name) {
+		return Seat{}, fmt.Errorf("%w: bad seat name %q (lowercase letters, digits, '.', '_' and '-')", ErrInvalid, name)
+	}
+	if session == "" {
+		return Seat{}, fmt.Errorf("%w: only a running session can hold a seat", ErrInvalid)
+	}
+	if _, err := b.store.GetAgent(ctx, name); err == nil {
+		return Seat{}, fmt.Errorf("%w: %q is an agent's name, so it can't be a seat", ErrInvalid, name)
+	} else if !errors.Is(err, ErrNotFound) {
+		return Seat{}, err
+	}
+	now := time.Now()
+	if err := b.store.ClaimSeat(ctx, name, agent, session, now.Add(-SessionTTL), now.UTC()); err != nil {
+		return Seat{}, err
+	}
+	b.notify(agent)
+	b.emit(Event{Kind: "seat", Type: "claimed", Agent: agent, Session: session, Name: name})
+	return b.store.GetSeat(ctx, name, now.Add(-SessionTTL))
+}
+
+// ReleaseSeat gives up the seat the session holds. With name empty it gives up
+// whichever seat that is. It returns the seat given up, or "" if none.
+func (b *Bus) ReleaseSeat(ctx context.Context, agent, session, name string) (string, error) {
+	if name == "" {
+		var err error
+		if name, err = b.store.SeatOf(ctx, agent, session); err != nil || name == "" {
+			return "", err
+		}
+	}
+	ok, err := b.store.ReleaseSeat(ctx, name, agent, session)
+	if err != nil || !ok {
+		return "", err
+	}
+	b.emit(Event{Kind: "seat", Type: "released", Agent: agent, Session: session, Name: name})
+	return name, nil
+}
+
+// FreeSeat frees a seat whoever holds it, for people clearing a stuck one.
+func (b *Bus) FreeSeat(ctx context.Context, name string) (bool, error) {
+	ok, err := b.store.ReleaseSeat(ctx, name, "", "")
+	if ok {
+		b.emit(Event{Kind: "seat", Type: "released", Name: name})
+	}
+	return ok, err
+}
+
+// Seats lists every seat with its holder.
+func (b *Bus) Seats(ctx context.Context) ([]Seat, error) {
+	return b.store.ListSeats(ctx, time.Now().Add(-SessionTTL))
+}
+
+// SeatOf is the seat the session holds, or "".
+func (b *Bus) SeatOf(ctx context.Context, agent, session string) (string, error) {
+	return b.store.SeatOf(ctx, agent, session)
+}
+
+// replySeat is the seat an answer to p should go to, or "" to answer by
+// agent as before. The sender's session tells which end of p it is when both
+// ends are the same agent, as between two Claude Code sessions.
+func replySeat(p Message, from, fromSession string) string {
+	isSender := p.From == from
+	if p.From == p.To && fromSession != "" && p.FromSession != "" {
+		isSender = p.FromSession == fromSession
+	}
+	if isSender {
+		return p.ToSeat
+	}
+	return p.FromSeat
+}

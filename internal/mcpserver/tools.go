@@ -26,7 +26,7 @@ var tools = []schema{
 		"name":        "send_message",
 		"description": "Message another AI agent or bot (for example Grok Bot, Claude, Codex or Grok): ask it something, hand it a task, or answer it. Returns message_id, thread_id and a note on when the recipient will see it. To answer a message, set in_reply_to to its message_id; to can then be left out.",
 		"inputSchema": obj([]string{"content"}, schema{
-			"to":          str("Recipient from list_agents (e.g. grok-bot, claude), or agent/session for one running session (e.g. claude/api). Optional when in_reply_to is set."),
+			"to":          str("Recipient from list_agents: an agent (e.g. grok-bot, claude), agent/session for one running session (e.g. claude/api), or a seat (e.g. night-shift-mm), which reaches whichever session holds it in any agent. Optional when in_reply_to is set."),
 			"content":     str("The message. For requests, make it self-contained: the recipient has none of your context."),
 			"in_reply_to": str("message_id being answered; the reply joins that thread."),
 			"thread_id":   str("Continue an existing thread without replying to a specific message."),
@@ -65,7 +65,17 @@ var tools = []schema{
 	},
 	{
 		"name":        "list_agents",
-		"description": "List the other AI agents and bots you can message, with what each one is for and any running sessions. A session's state, when shown, is busy, idle, or waiting (stopped until its user answers).",
+		"description": "List the other AI agents and bots you can message, with what each one is for and any running sessions, and the seats with who holds each. A session's state, when shown, is busy, idle, or waiting (stopped until its user answers).",
+		"inputSchema": obj(nil, schema{}),
+	},
+	{
+		"name":        "claim_seat",
+		"description": "Take a seat, a standing role such as night-shift-mm, for this session. Messages sent to the seat's name then reach this session, including ones that waited while nobody held it, and your messages carry the seat so answers come back to it. Refused while another running session holds the seat. A session holds one seat; claiming another gives up the first.",
+		"inputSchema": obj([]string{"seat"}, schema{"seat": str("The seat's name, e.g. night-shift-mm.")}),
+	},
+	{
+		"name":        "release_seat",
+		"description": "Give up the seat this session holds, so another session can claim it. Messages to the seat wait until one does.",
 		"inputSchema": obj(nil, schema{}),
 	},
 }
@@ -84,6 +94,7 @@ type toolArgs struct {
 	Title          string  `json:"title"`
 	Context        string  `json:"context"`
 	Wanted         string  `json:"wanted"`
+	Seat           string  `json:"seat"`
 	WaitSeconds    float64 `json:"wait_seconds"`
 	TimeoutSeconds float64 `json:"timeout_seconds"`
 }
@@ -165,8 +176,30 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		out = t
 	case "list_agents":
 		var agents []bus.Agent
+		var seats []bus.Seat
 		agents, err = s.c.Agents(ctx)
-		out = map[string]any{"you": s.name, "agents": agents}
+		if err == nil {
+			seats, err = s.c.Seats(ctx)
+		}
+		you := map[string]string{"agent": s.name}
+		for _, st := range seats {
+			if st.Held && st.Agent == s.name && st.Session == s.c.Session() {
+				you["seat"] = st.Name
+			}
+		}
+		out = map[string]any{"you": you, "agents": agents, "seats": seats}
+	case "claim_seat":
+		if s.c.Session() == "" {
+			return toolText("This connection isn't tied to a running session, so it can't hold a seat.", true), nil
+		}
+		out, err = s.c.ClaimSeat(ctx, a.Seat)
+	case "release_seat":
+		var name string
+		name, err = s.c.ReleaseSeat(ctx)
+		if err == nil && name == "" {
+			return toolText("This session holds no seat.", false), nil
+		}
+		out = map[string]string{"released": name}
 	default:
 		return nil, &rpcError{-32602, "unknown tool: " + p.Name}
 	}

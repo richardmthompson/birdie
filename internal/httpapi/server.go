@@ -38,6 +38,9 @@ func New(b *bus.Bus, log *slog.Logger) http.Handler {
 	mux.HandleFunc("DELETE /v1/sessions/{id}", s.auth(s.endSession))
 	mux.HandleFunc("GET /v1/threads/{id}", s.auth(s.thread))
 	mux.HandleFunc("PATCH /v1/threads/{id}", s.auth(s.renameThread))
+	mux.HandleFunc("GET /v1/seats", s.auth(s.seats))
+	mux.HandleFunc("PUT /v1/seats/{name}", s.auth(s.claimSeat))
+	mux.HandleFunc("DELETE /v1/seats/{name}", s.auth(s.releaseSeat))
 	return mux
 }
 
@@ -197,6 +200,8 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		status = http.StatusForbidden
 	case errors.Is(err, bus.ErrNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, bus.ErrConflict):
+		status = http.StatusConflict
 	case errors.Is(err, bus.ErrLoop):
 		status = http.StatusTooManyRequests
 	case errors.Is(err, context.Canceled):
@@ -214,4 +219,38 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+func (s *server) seats(w http.ResponseWriter, r *http.Request, _ bus.Agent) {
+	seats, err := s.b.Seats(r.Context())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"seats": seats})
+}
+
+// claimSeat makes the session named by ?session= the seat's holder.
+func (s *server) claimSeat(w http.ResponseWriter, r *http.Request, a bus.Agent) {
+	seat, err := s.b.ClaimSeat(r.Context(), a.Name, r.URL.Query().Get("session"), r.PathValue("name"))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, seat)
+}
+
+// releaseSeat gives up the seat if the session named by ?session= holds it.
+// The name "-" means whichever seat that session holds.
+func (s *server) releaseSeat(w http.ResponseWriter, r *http.Request, a bus.Agent) {
+	name := r.PathValue("name")
+	if name == "-" {
+		name = ""
+	}
+	released, err := s.b.ReleaseSeat(r.Context(), a.Name, r.URL.Query().Get("session"), name)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"released": released})
 }

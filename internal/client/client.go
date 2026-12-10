@@ -175,3 +175,24 @@ func (c *Client) ReportSession(ctx context.Context, id string, in bus.SessionInp
 func (c *Client) EndSession(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/sessions/"+url.PathEscape(id), nil, nil)
 }
+
+// Seats lists every seat with its holder.
+func (c *Client) Seats(ctx context.Context) ([]bus.Seat, error) {
+	var out struct{ Seats []bus.Seat }
+	return out.Seats, c.do(ctx, http.MethodGet, "/v1/seats", nil, &out)
+}
+
+// ClaimSeat makes this client's session the seat's holder.
+func (c *Client) ClaimSeat(ctx context.Context, name string) (bus.Seat, error) {
+	var out bus.Seat
+	path := "/v1/seats/" + url.PathEscape(name) + "?session=" + url.QueryEscape(c.Session())
+	return out, c.do(ctx, http.MethodPut, path, nil, &out)
+}
+
+// ReleaseSeat gives up the seat this client's session holds, returning its
+// name, or "" if it held none.
+func (c *Client) ReleaseSeat(ctx context.Context) (string, error) {
+	var out struct{ Released string }
+	path := "/v1/seats/-?session=" + url.QueryEscape(c.Session())
+	return out.Released, c.do(ctx, http.MethodDelete, path, nil, &out)
+}

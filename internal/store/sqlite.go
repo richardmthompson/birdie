@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 	last_seen INTEGER NOT NULL,
 	PRIMARY KEY (agent, id)
 );
+CREATE TABLE IF NOT EXISTS seats (
+	name       TEXT PRIMARY KEY,
+	agent      TEXT NOT NULL DEFAULT '',
+	session    TEXT NOT NULL DEFAULT '',
+	claimed_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // columns added to existing databases, oldest first.
@@ -80,10 +86,13 @@ var addedColumns = []struct{ table, column, def string }{
 	{"sessions", "branch", "TEXT NOT NULL DEFAULT ''"},
 	{"sessions", "state", "TEXT NOT NULL DEFAULT ''"},
 	{"sessions", "ended_at", "INTEGER NOT NULL DEFAULT 0"},
+	// from_seat and to_seat route a message by seat; see bus.Seat.
+	{"messages", "from_seat", "TEXT NOT NULL DEFAULT ''"},
+	{"messages", "to_seat", "TEXT NOT NULL DEFAULT ''"},
 }
 
 const (
-	msgCols     = `m.id, m.thread_id, m.in_reply_to, m.sender, m.recipient, m.from_session, m.to_session, m.content, m.meta, m.status, m.attempts, m.created_at`
+	msgCols     = `m.id, m.thread_id, m.in_reply_to, m.sender, m.recipient, m.from_session, m.to_session, m.content, m.meta, m.status, m.attempts, m.created_at, m.from_seat, m.to_seat`
 	agentCols   = `a.name, a.token_hash, a.delivery, a.config, a.created_at`
 	sessionCols = `agent, id, name, cwd, branch, tier, state, active_at, last_seen, ended_at`
 	// trackCols follow msgCols for the delivery details birdie's own commands show.
@@ -249,7 +258,7 @@ func scanMessage(r scanner) (bus.Message, error) {
 	var m bus.Message
 	var meta string
 	var created int64
-	if err := r.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created); err != nil {
+	if err := r.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created, &m.FromSeat, &m.ToSeat); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return m, bus.ErrNotFound
 		}
@@ -367,9 +376,9 @@ func insertMessage(ctx context.Context, db execer, m bus.Message) error {
 		}
 	}
 	_, err := db.ExecContext(ctx,
-		`INSERT INTO messages (id, thread_id, in_reply_to, sender, recipient, from_session, to_session, content, meta, status, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli())
+		`INSERT INTO messages (id, thread_id, in_reply_to, sender, recipient, from_session, to_session, from_seat, to_seat, content, meta, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ThreadID, m.InReplyTo, m.From, m.To, m.FromSession, m.ToSession, m.FromSeat, m.ToSeat, m.Content, string(meta), m.Status, m.CreatedAt.UnixMilli())
 	return err
 }
 
@@ -440,9 +449,10 @@ func inboxWhere(f bus.ClaimFilter, now time.Time) (string, []any) {
 	}
 	if f.Session != "" {
 		if f.Unpinned {
-			// Mail for a session that has gone falls to this one too.
-			q += ` AND (m.to_session = ? OR m.to_session = '' OR m.to_session NOT IN
-				(SELECT id FROM sessions WHERE agent = ? AND last_seen >= ? AND ended_at = 0))`
+			// Mail for a session that has gone falls to this one too, except
+			// mail for a seat, which waits for the seat's next holder.
+			q += ` AND (m.to_session = ? OR (m.to_seat = '' AND (m.to_session = '' OR m.to_session NOT IN
+				(SELECT id FROM sessions WHERE agent = ? AND last_seen >= ? AND ended_at = 0))))`
 			args = append(args, f.Session, f.Agent, f.LiveSince.UnixMilli())
 		} else {
 			q += ` AND m.to_session = ?`
@@ -509,7 +519,7 @@ func (s *SQLite) DueOutbound(ctx context.Context, now time.Time, limit int) ([]b
 		var meta, cfg string
 		var mCreated, aCreated int64
 		m, a := &o.Message, &o.Agent
-		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &mCreated,
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &mCreated, &m.FromSeat, &m.ToSeat,
 			&a.Name, &a.TokenHash, &a.Delivery, &cfg, &aCreated); err != nil {
 			return nil, err
 		}
@@ -736,7 +746,7 @@ func collectTracked(rows *sql.Rows, err error) ([]Tracked, error) {
 		var meta string
 		var created, delivered, errorAt, next int64
 		m := &t.Message
-		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created,
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.InReplyTo, &m.From, &m.To, &m.FromSession, &m.ToSession, &m.Content, &meta, &m.Status, &m.Attempts, &created, &m.FromSeat, &m.ToSeat,
 			&delivered, &t.TakenBy, &t.Error, &errorAt, &next); err != nil {
 			return nil, err
 		}
