@@ -270,10 +270,12 @@ type Store interface {
 	GetMessage(ctx context.Context, id string) (Message, error)
 	// ThreadAccess reports whether the thread has any messages and whether
 	// agent sent or received one of them.
-	ThreadAccess(ctx context.Context, threadID, agent string) (exists, member bool, err error)
+	// A non-empty seat counts as a member wherever a message went to or came
+	// from that seat.
+	ThreadAccess(ctx context.Context, threadID, agent, seat string) (exists, member bool, err error)
 	// Thread returns every message in the thread once agent is in it, and
 	// none before.
-	Thread(ctx context.Context, threadID, agent string) ([]Message, error)
+	Thread(ctx context.Context, threadID, agent, seat string) ([]Message, error)
 	// SendMessage stores m, and t if m's thread has no record yet, together:
 	// both or neither.
 	SendMessage(ctx context.Context, m Message, t Thread) error
@@ -326,9 +328,9 @@ type Store interface {
 	RecentSessions(ctx context.Context, agent string, since time.Time) ([]Session, error)
 
 	// ClaimSeat makes session of agent the seat's holder, unless another
-	// session that has reported since liveSince holds it (ErrConflict). The
-	// session gives up any other seat it held, and messages waiting for the
-	// seat move to it.
+	// session that has reported since liveSince holds it (ErrConflict) or an
+	// agent has the name (ErrInvalid). The session gives up any other seat
+	// it held.
 	ClaimSeat(ctx context.Context, name, agent, session string, liveSince, now time.Time) error
 	// ReleaseSeat frees the seat if session of agent holds it; with agent
 	// empty it frees it whoever holds it. It reports whether it did.

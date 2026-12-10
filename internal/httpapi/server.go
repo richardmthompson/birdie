@@ -159,12 +159,13 @@ func (s *server) endSession(w http.ResponseWriter, r *http.Request, a bus.Agent)
 }
 
 func (s *server) thread(w http.ResponseWriter, r *http.Request, a bus.Agent) {
-	msgs, err := s.b.Thread(r.Context(), r.PathValue("id"), a.Name)
+	session := r.URL.Query().Get("session")
+	msgs, err := s.b.ThreadFor(r.Context(), r.PathValue("id"), a.Name, session)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	t, err := s.b.ThreadInfo(r.Context(), r.PathValue("id"), a.Name)
+	t, err := s.b.ThreadInfoFor(r.Context(), r.PathValue("id"), a.Name, session)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -181,7 +182,7 @@ func (s *server) renameThread(w http.ResponseWriter, r *http.Request, a bus.Agen
 		s.fail(w, errors.Join(bus.ErrInvalid, err))
 		return
 	}
-	t, err := s.b.RenameThread(r.Context(), r.PathValue("id"), a.Name, in.Title)
+	t, err := s.b.RenameThreadFor(r.Context(), r.PathValue("id"), a.Name, r.URL.Query().Get("session"), in.Title)
 	if err != nil {
 		s.fail(w, err)
 		return

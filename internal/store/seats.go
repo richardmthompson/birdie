@@ -17,8 +17,7 @@ const seatHeld = `EXISTS (SELECT 1 FROM sessions s WHERE s.agent = st.agent AND 
 const seatCols = `st.name, st.agent, st.session, st.claimed_at,
 	COALESCE((SELECT s.name FROM sessions s WHERE s.agent = st.agent AND s.id = st.session), ''),
 	` + seatHeld + `,
-	(SELECT COUNT(*) FROM messages m WHERE m.to_seat = st.name AND m.status = 'queued' AND (m.recipient = '' OR NOT EXISTS
-		(SELECT 1 FROM sessions s WHERE s.agent = m.recipient AND s.id = m.to_session AND s.last_seen >= ? AND s.ended_at = 0)))`
+	(SELECT COUNT(*) FROM messages m WHERE m.to_seat = st.name AND m.status = 'queued')`
 
 func scanSeat(r scanner) (bus.Seat, error) {
 	var st bus.Seat
@@ -52,6 +51,14 @@ func (s *SQLite) ClaimSeat(ctx context.Context, name, agent, session string, liv
 	if held && (holder != agent || holderSession != session) {
 		return fmt.Errorf("%w: seat %q is held by %s/%s, which is still running", bus.ErrConflict, name, holder, holderSession)
 	}
+	// Agents and seats share one set of names, so an address is never both.
+	var isAgent bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE name = ?)`, name).Scan(&isAgent); err != nil {
+		return err
+	}
+	if isAgent {
+		return fmt.Errorf("%w: %q is an agent's name, so it can't be a seat", bus.ErrInvalid, name)
+	}
 	// A session holds one seat: taking this one gives up any other.
 	if _, err := tx.ExecContext(ctx, `UPDATE seats SET agent = '', session = '' WHERE agent = ? AND session = ? AND name != ?`, agent, session, name); err != nil {
 		return err
@@ -60,14 +67,6 @@ func (s *SQLite) ClaimSeat(ctx context.Context, name, agent, session string, liv
 		`INSERT INTO seats (name, agent, session, claimed_at) VALUES (?, ?, ?, ?)
 		 ON CONFLICT(name) DO UPDATE SET agent = excluded.agent, session = excluded.session, claimed_at = excluded.claimed_at`,
 		name, agent, session, now.UnixMilli()); err != nil {
-		return err
-	}
-	// Messages for the seat that nobody has taken move to the new holder,
-	// including ones a previous holder claimed and never confirmed.
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE messages SET recipient = ?, to_session = ?, status = 'queued', lease_until = 0
-		 WHERE to_seat = ? AND (status = 'queued' OR (status = 'claimed' AND lease_until > 0 AND lease_until <= ?))`,
-		agent, session, name, now.UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -89,7 +88,7 @@ func (s *SQLite) ReleaseSeat(ctx context.Context, name, agent, session string) (
 
 func (s *SQLite) GetSeat(ctx context.Context, name string, liveSince time.Time) (bus.Seat, error) {
 	since := liveSince.UnixMilli()
-	return scanSeat(s.db.QueryRowContext(ctx, `SELECT `+seatCols+` FROM seats st WHERE st.name = ?`, since, since, name))
+	return scanSeat(s.db.QueryRowContext(ctx, `SELECT `+seatCols+` FROM seats st WHERE st.name = ?`, since, name))
 }
 
 func (s *SQLite) SeatOf(ctx context.Context, agent, session string) (string, error) {
@@ -106,7 +105,7 @@ func (s *SQLite) SeatOf(ctx context.Context, agent, session string) (string, err
 
 func (s *SQLite) ListSeats(ctx context.Context, liveSince time.Time) ([]bus.Seat, error) {
 	since := liveSince.UnixMilli()
-	rows, err := s.db.QueryContext(ctx, `SELECT `+seatCols+` FROM seats st ORDER BY st.name`, since, since)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+seatCols+` FROM seats st ORDER BY st.name`, since)
 	if err != nil {
 		return nil, err
 	}

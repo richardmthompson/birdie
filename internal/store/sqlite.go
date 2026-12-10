@@ -298,10 +298,20 @@ func (s *SQLite) CreateAgent(ctx context.Context, a bus.Agent) error {
 	if a.Config == nil {
 		cfg = []byte("{}")
 	}
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO agents (name, token_hash, delivery, config, created_at) VALUES (?, ?, ?, ?, ?)`,
-		a.Name, a.TokenHash, a.Delivery, string(cfg), a.CreatedAt.UnixMilli())
-	return err
+	// Agents and seats share one set of names, so an address is never both.
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO agents (name, token_hash, delivery, config, created_at)
+		 SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM seats WHERE name = ?)`,
+		a.Name, a.TokenHash, a.Delivery, string(cfg), a.CreatedAt.UnixMilli(), a.Name)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("%w: %q is a seat's name", bus.ErrInvalid, a.Name)
+	}
+	return nil
 }
 
 func (s *SQLite) DeleteAgent(ctx context.Context, name string) error {
@@ -386,11 +396,11 @@ func (s *SQLite) GetMessage(ctx context.Context, id string) (bus.Message, error)
 	return scanMessage(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.id = ?`, id))
 }
 
-func (s *SQLite) ThreadAccess(ctx context.Context, threadID, agent string) (bool, bool, error) {
+func (s *SQLite) ThreadAccess(ctx context.Context, threadID, agent, seat string) (bool, bool, error) {
 	var total, mine int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(sender = ? OR recipient = ?), 0) FROM messages WHERE thread_id = ?`,
-		agent, agent, threadID).Scan(&total, &mine)
+		`SELECT COUNT(*), COALESCE(SUM(sender = ? OR recipient = ? OR (? != '' AND (from_seat = ? OR to_seat = ?))), 0) FROM messages WHERE thread_id = ?`,
+		agent, agent, seat, seat, seat, threadID).Scan(&total, &mine)
 	return total > 0, mine > 0, err
 }
 
@@ -429,36 +439,47 @@ func (s *SQLite) ThreadSessions(ctx context.Context, threadID, agent string) ([]
 // including those from before agent joined and between other members, once
 // agent has sent or received one there. birdie's notices to other members
 // about their own deliveries are left out. Nothing, for anyone else.
-func (s *SQLite) Thread(ctx context.Context, threadID, agent string) ([]bus.Message, error) {
+func (s *SQLite) Thread(ctx context.Context, threadID, agent, seat string) ([]bus.Message, error) {
 	return collectMessages(s.db.QueryContext(ctx,
 		`SELECT `+msgCols+` FROM messages m WHERE m.thread_id = ?
-			AND EXISTS (SELECT 1 FROM messages x WHERE x.thread_id = m.thread_id AND (x.sender = ? OR x.recipient = ?))
+			AND EXISTS (SELECT 1 FROM messages x WHERE x.thread_id = m.thread_id
+				AND (x.sender = ? OR x.recipient = ? OR (? != '' AND (x.from_seat = ? OR x.to_seat = ?))))
 			AND (m.sender NOT IN (?, ?) OR m.recipient = ?)
 		ORDER BY m.seq`,
-		threadID, agent, agent, bus.SystemSender, bus.LegacySystemSender, agent))
+		threadID, agent, agent, seat, seat, seat, bus.SystemSender, bus.LegacySystemSender, agent))
 }
 
 // inboxWhere is the condition for messages a ClaimFilter may take. It uses the
 // messages alias m.
 func inboxWhere(f bus.ClaimFilter, now time.Time) (string, []any) {
-	q := ` m.recipient = ? AND (m.status = 'queued' OR (m.status = 'claimed' AND m.lease_until > 0 AND m.lease_until <= ?))`
-	args := []any{f.Agent, now.UnixMilli()}
+	q := ` (m.status = 'queued' OR (m.status = 'claimed' AND m.lease_until > 0 AND m.lease_until <= ?))`
+	args := []any{now.UnixMilli()}
 	if f.Thread != "" {
 		q += ` AND m.thread_id = ?`
 		args = append(args, f.Thread)
 	}
+	// Mail to a seat goes to the session holding the seat when it is taken,
+	// and to nobody else: not the agent's default, not a former holder, and
+	// not a receiver that names no session.
+	q += ` AND ((m.recipient = ? AND m.to_seat = ''`
+	args = append(args, f.Agent)
 	if f.Session != "" {
 		if f.Unpinned {
-			// Mail for a session that has gone falls to this one too, except
-			// mail for a seat, which waits for the seat's next holder.
-			q += ` AND (m.to_session = ? OR (m.to_seat = '' AND (m.to_session = '' OR m.to_session NOT IN
-				(SELECT id FROM sessions WHERE agent = ? AND last_seen >= ? AND ended_at = 0))))`
+			// Mail for a session that has gone falls to this one too.
+			q += ` AND (m.to_session = ? OR m.to_session = '' OR m.to_session NOT IN
+				(SELECT id FROM sessions WHERE agent = ? AND last_seen >= ? AND ended_at = 0))`
 			args = append(args, f.Session, f.Agent, f.LiveSince.UnixMilli())
 		} else {
 			q += ` AND m.to_session = ?`
 			args = append(args, f.Session)
 		}
 	}
+	q += `)`
+	if f.Session != "" {
+		q += ` OR m.to_seat IN (SELECT name FROM seats WHERE agent = ? AND session = ?)`
+		args = append(args, f.Agent, f.Session)
+	}
+	q += `)`
 	return q, args
 }
 
@@ -476,11 +497,17 @@ func (s *SQLite) ClaimInbox(ctx context.Context, f bus.ClaimFilter, now time.Tim
 		return msgs, err
 	}
 	for i := range msgs {
+		msgs[i].To = f.Agent
+		if msgs[i].ToSeat != "" {
+			msgs[i].ToSession = f.Session
+		}
 		if f.LeaseUntil.IsZero() {
-			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'delivered', delivered_at = ?, taken_by = ? WHERE id = ?`, now.UnixMilli(), f.Session, msgs[i].ID)
+			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'delivered', delivered_at = ?, taken_by = ?, recipient = ?,
+				to_session = CASE WHEN to_seat = '' THEN to_session ELSE ? END WHERE id = ?`, now.UnixMilli(), f.Session, f.Agent, f.Session, msgs[i].ID)
 			msgs[i].Status = bus.StatusDelivered
 		} else {
-			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'claimed', lease_until = ?, taken_by = ? WHERE id = ?`, f.LeaseUntil.UnixMilli(), f.Session, msgs[i].ID)
+			_, err = tx.ExecContext(ctx, `UPDATE messages SET status = 'claimed', lease_until = ?, taken_by = ?, recipient = ?,
+				to_session = CASE WHEN to_seat = '' THEN to_session ELSE ? END WHERE id = ?`, f.LeaseUntil.UnixMilli(), f.Session, f.Agent, f.Session, msgs[i].ID)
 			msgs[i].Status = bus.StatusClaimed
 		}
 		if err != nil {

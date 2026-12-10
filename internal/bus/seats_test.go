@@ -46,17 +46,18 @@ func TestSeatReachesItsHolderInAnyAgent(t *testing.T) {
 	claim(t, b, "agy", "a1", "night-shift-mm")
 
 	m := send(t, b, "claude", bus.SendInput{To: "night-shift-mm", Content: "brief", FromSession: "c1"})
-	if m.To != "agy" || m.ToSession != "a1" || m.ToSeat != "night-shift-mm" {
-		t.Fatalf("routed to %s/%s seat %q", m.To, m.ToSession, m.ToSeat)
-	}
-	if !strings.Contains(m.Note, "seat night-shift-mm") {
-		t.Errorf("note = %q", m.Note)
+	if m.ToSeat != "night-shift-mm" || !strings.Contains(m.Note, "seat night-shift-mm") {
+		t.Fatalf("seat %q, note %q", m.ToSeat, m.Note)
 	}
 	if got := take(t, b, "agy", "a2"); len(got) != 0 {
 		t.Fatalf("the agy default took seat mail: %v", contents(got))
 	}
-	if got := take(t, b, "agy", "a1"); len(got) != 1 || got[0].Content != "brief" {
-		t.Fatalf("holder got %v", contents(got))
+	if got := take(t, b, "claude", "c1"); len(got) != 0 {
+		t.Fatalf("another agent took seat mail: %v", contents(got))
+	}
+	got := take(t, b, "agy", "a1")
+	if len(got) != 1 || got[0].Content != "brief" || got[0].To != "agy" || got[0].ToSession != "a1" {
+		t.Fatalf("holder got %+v", got)
 	}
 }
 
@@ -194,17 +195,34 @@ func TestAnswersGoBackBySeat(t *testing.T) {
 
 	// Claude to Claude: the answer from arlabs goes back to vox-prime.
 	q := send(t, b, "claude", bus.SendInput{To: "arlabs", Content: "q", FromSession: "c1"})
-	if q.FromSeat != "vox-prime" || q.ToSession != "c2" {
+	if q.FromSeat != "vox-prime" || q.ToSeat != "arlabs" {
 		t.Fatalf("q = %+v", q)
 	}
+	take(t, b, "claude", "c2")
 	a := send(t, b, "claude", bus.SendInput{InReplyTo: q.ID, Content: "a", FromSession: "c2"})
-	if a.ToSeat != "vox-prime" || a.ToSession != "c1" || a.FromSeat != "arlabs" {
+	if a.ToSeat != "vox-prime" || a.FromSeat != "arlabs" {
 		t.Fatalf("answer = %+v", a)
+	}
+	if got := take(t, b, "claude", "c1"); len(got) != 1 || got[0].Content != "a" {
+		t.Fatalf("vox-prime got %v", contents(got))
 	}
 	// vox-prime following up on its own message goes to arlabs again.
 	f := send(t, b, "claude", bus.SendInput{InReplyTo: q.ID, Content: "more", FromSession: "c1"})
-	if f.ToSeat != "arlabs" || f.ToSession != "c2" {
+	if f.ToSeat != "arlabs" {
 		t.Fatalf("follow-up = %+v", f)
+	}
+	take(t, b, "claude", "c2")
+
+	// A new session takes the vox-prime seat over and follows up on the
+	// seat's earlier question: it goes to arlabs, not back to itself.
+	report(t, b, "claude", "c9", "vox-prime-2", bus.TierPush, time.Now())
+	if err := b.EndSession(context.Background(), "claude", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, b, "claude", "c9", "vox-prime")
+	f2 := send(t, b, "claude", bus.SendInput{InReplyTo: q.ID, Content: "from the new vox-prime", FromSession: "c9"})
+	if f2.ToSeat != "arlabs" || f2.FromSeat != "vox-prime" {
+		t.Fatalf("takeover follow-up = %+v", f2)
 	}
 
 	// The ceo seat moves to a new agy session; an answer to its old message
@@ -216,8 +234,145 @@ func TestAnswersGoBackBySeat(t *testing.T) {
 	}
 	claim(t, b, "agy", "a9", "ceo")
 	a2 := send(t, b, "claude", bus.SendInput{InReplyTo: q2.ID, Content: "to ceo", FromSession: "c2"})
-	if a2.To != "agy" || a2.ToSession != "a9" {
+	if a2.ToSeat != "ceo" {
 		t.Fatalf("answer to moved seat = %+v", a2)
+	}
+	if got := take(t, b, "agy", "a9"); len(got) != 1 || got[0].Content != "to ceo" {
+		t.Fatalf("new ceo got %v", contents(got))
+	}
+}
+
+// A seat moving to another agent carries its conversations: the new holder
+// may answer the seat's messages and read their threads.
+func TestNewHolderInAnotherAgentSpeaksForTheSeat(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	addAgent(t, st, "agy", nil)
+	addAgent(t, st, "codex", nil)
+	now := time.Now()
+	report(t, b, "codex", "x1", "x", bus.TierPull, now)
+	report(t, b, "claude", "c1", "a", bus.TierPush, now)
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, now)
+	claim(t, b, "codex", "x1", "builder")
+	claim(t, b, "claude", "c1", "arlabs")
+	q := send(t, b, "codex", bus.SendInput{To: "arlabs", Content: "q", FromSession: "x1"})
+	take(t, b, "claude", "c1")
+	if err := b.EndSession(ctx, "claude", "c1"); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, b, "agy", "a1", "arlabs")
+	if _, err := b.ThreadFor(ctx, q.ThreadID, "agy", "a2"); !errors.Is(err, bus.ErrNotFound) {
+		t.Fatalf("a session without the seat read the thread: %v", err)
+	}
+	if msgs, err := b.ThreadFor(ctx, q.ThreadID, "agy", "a1"); err != nil || len(msgs) != 1 {
+		t.Fatalf("new holder reads thread: %v, %v", contents(msgs), err)
+	}
+	a := send(t, b, "agy", bus.SendInput{InReplyTo: q.ID, Content: "answered by agy", FromSession: "a1"})
+	if a.ToSeat != "builder" {
+		t.Fatalf("answer = %+v", a)
+	}
+}
+
+// A message a stopped holder claimed and never confirmed goes to the next
+// holder once its lease runs out, even if the seat changed hands first.
+func TestUnconfirmedSeatMailPassesToTheNextHolder(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	now := time.Now()
+	report(t, b, "claude", "c1", "sender", bus.TierPush, now)
+	report(t, b, "claude", "c2", "old", bus.TierPush, now)
+	report(t, b, "claude", "c3", "new", bus.TierPush, now)
+	claim(t, b, "claude", "c2", "arlabs")
+	send(t, b, "claude", bus.SendInput{To: "arlabs", Content: "x", FromSession: "c1"})
+	got, err := b.ReceiveFor(ctx, bus.ReceiveInput{Agent: "claude", Session: "c2", Lease: 50 * time.Millisecond})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("old holder: %v, %v", contents(got), err)
+	}
+	if err := b.EndSession(ctx, "claude", "c2"); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, b, "claude", "c3", "arlabs")
+	time.Sleep(100 * time.Millisecond)
+	if got := take(t, b, "claude", "c3"); len(got) != 1 {
+		t.Fatalf("new holder got %v", contents(got))
+	}
+}
+
+// Only the holder takes seat mail: not a former holder, and not a receiver
+// that names no session.
+func TestOnlyTheHolderTakesSeatMail(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	now := time.Now()
+	report(t, b, "claude", "c1", "sender", bus.TierPush, now)
+	report(t, b, "claude", "c2", "holder", bus.TierPush, now)
+	claim(t, b, "claude", "c2", "arlabs")
+	send(t, b, "claude", bus.SendInput{To: "arlabs", Content: "x", FromSession: "c1"})
+	if got, _ := b.ReceiveFor(ctx, bus.ReceiveInput{Agent: "claude"}); len(got) != 0 {
+		t.Fatalf("a receiver with no session took seat mail: %v", contents(got))
+	}
+	if _, err := b.ReleaseSeat(ctx, "claude", "c2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := take(t, b, "claude", "c2"); len(got) != 0 {
+		t.Fatalf("former holder took seat mail: %v", contents(got))
+	}
+}
+
+// A holder that stops reporting and comes back still gets what was sent
+// meanwhile, without claiming again.
+func TestHolderThatComesBackGetsWhatWaited(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	addAgent(t, st, "agy", nil)
+	now := time.Now()
+	report(t, b, "claude", "c1", "sender", bus.TierPush, now)
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, now)
+	claim(t, b, "agy", "a1", "ceo")
+	if err := b.EndSession(ctx, "agy", "a1"); err != nil {
+		t.Fatal(err)
+	}
+	m := send(t, b, "claude", bus.SendInput{To: "ceo", Content: "while away", FromSession: "c1"})
+	if !strings.HasPrefix(m.Note, "held:") {
+		t.Fatalf("note = %q", m.Note)
+	}
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, time.Now())
+	if got := take(t, b, "agy", "a1"); len(got) != 1 {
+		t.Fatalf("returning holder got %v", contents(got))
+	}
+}
+
+func TestClaimNeedsARunningSessionOfTheAgent(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	addAgent(t, st, "agy", nil)
+	report(t, b, "claude", "c1", "night-shift-mm", bus.TierPush, time.Now())
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, time.Now())
+	if _, err := b.ClaimSeat(ctx, "claude", "typo", "x"); !errors.Is(err, bus.ErrNotFound) {
+		t.Errorf("unknown session: err = %v", err)
+	}
+	if _, err := b.ClaimSeat(ctx, "claude", "a1", "x"); !errors.Is(err, bus.ErrNotFound) {
+		t.Errorf("another agent's session: err = %v", err)
+	}
+	seat, err := b.ClaimSeat(ctx, "claude", "night-shift-mm", "night-shift-mm") // by session name
+	if err != nil || seat.Session != "c1" {
+		t.Fatalf("claim by name: %+v, %v", seat, err)
+	}
+}
+
+func TestAgentsCantTakeSeatNames(t *testing.T) {
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	report(t, b, "claude", "c1", "x", bus.TierPush, time.Now())
+	claim(t, b, "claude", "c1", "ceo")
+	a := bus.Agent{Name: "ceo", TokenHash: bus.HashToken("t"), Delivery: bus.DeliveryPull, CreatedAt: time.Now()}
+	if err := st.CreateAgent(context.Background(), a); !errors.Is(err, bus.ErrInvalid) {
+		t.Fatalf("err = %v, want ErrInvalid", err)
 	}
 }
 

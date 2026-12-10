@@ -2,15 +2,14 @@ package bus
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
 
 // ClaimSeat makes the session the seat's holder. It fails with ErrConflict
 // while another running session holds it. A seat can't share a name with an
-// agent, so an address is never both. Messages waiting for the seat move to
-// the session.
+// agent, so an address is never both. Messages waiting for the seat are the
+// session's from then on.
 func (b *Bus) ClaimSeat(ctx context.Context, agent, session, name string) (Seat, error) {
 	if !ValidName(name) {
 		return Seat{}, fmt.Errorf("%w: bad seat name %q (lowercase letters, digits, '.', '_' and '-')", ErrInvalid, name)
@@ -18,11 +17,13 @@ func (b *Bus) ClaimSeat(ctx context.Context, agent, session, name string) (Seat,
 	if session == "" {
 		return Seat{}, fmt.Errorf("%w: only a running session can hold a seat", ErrInvalid)
 	}
-	if _, err := b.store.GetAgent(ctx, name); err == nil {
-		return Seat{}, fmt.Errorf("%w: %q is an agent's name, so it can't be a seat", ErrInvalid, name)
-	} else if !errors.Is(err, ErrNotFound) {
+	// The session must be one of the agent's running ones, named by id or
+	// by a name only one of them has.
+	s, err := b.findSession(ctx, Agent{Name: agent}, session)
+	if err != nil {
 		return Seat{}, err
 	}
+	session = s.ID
 	now := time.Now()
 	if err := b.store.ClaimSeat(ctx, name, agent, session, now.Add(-SessionTTL), now.UTC()); err != nil {
 		return Seat{}, err
@@ -68,16 +69,36 @@ func (b *Bus) SeatOf(ctx context.Context, agent, session string) (string, error)
 	return b.store.SeatOf(ctx, agent, session)
 }
 
-// replySeat is the seat an answer to p should go to, or "" to answer by
-// agent as before. The sender's session tells which end of p it is when both
-// ends are the same agent, as between two Claude Code sessions.
-func replySeat(p Message, from, fromSession string) string {
-	isSender := p.From == from
-	if p.From == p.To && fromSession != "" && p.FromSession != "" {
-		isSender = p.FromSession == fromSession
+// senderSide reports whether the sender of an answer to p stands at p's
+// sending end. Its seat decides first, so a session that took a seat over
+// speaks for it; then the agent; and when both ends are one agent, as between
+// two Claude Code sessions, the session.
+func senderSide(p Message, from, fromSession, fromSeat string) bool {
+	if fromSeat != "" && p.FromSeat != p.ToSeat {
+		switch fromSeat {
+		case p.FromSeat:
+			return true
+		case p.ToSeat:
+			return false
+		}
 	}
-	if isSender {
-		return p.ToSeat
+	if p.From != p.To {
+		return p.From == from
 	}
-	return p.FromSeat
+	if fromSession != "" && p.FromSession != "" {
+		return p.FromSession == fromSession
+	}
+	return false
+}
+
+// seatNote says when a message to the seat will be seen.
+func (b *Bus) seatNote(ctx context.Context, seat Seat) string {
+	if !seat.Held {
+		return fmt.Sprintf("held: no running session holds seat %s; whichever session holds it next gets this", seat.Name)
+	}
+	to, err := b.store.GetAgent(ctx, seat.Agent)
+	if err != nil {
+		return "queued for seat " + seat.Name
+	}
+	return "seat " + seat.Name + ", " + b.deliveryNote(ctx, to, Message{ToSession: seat.Session})
 }
