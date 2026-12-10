@@ -152,6 +152,18 @@ func (s *SQLite) AddSeat(ctx context.Context, name string) (bool, error) {
 }
 
 func (s *SQLite) RemoveSeat(ctx context.Context, name string, liveSince time.Time) error {
+	// One statement, so a claim or a send can't slip in between the checks
+	// and the delete. Mail a session took and hasn't confirmed counts as
+	// waiting: it comes back to the seat if never confirmed.
+	res, err := s.db.ExecContext(ctx, `DELETE FROM seats AS st WHERE st.name = ? AND NOT `+seatHeld+`
+		AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.to_seat = st.name AND m.status IN ('queued', 'claimed'))`,
+		name, liveSince.UnixMilli())
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
 	st, err := s.GetSeat(ctx, name, liveSince)
 	if err != nil {
 		return err
@@ -159,9 +171,5 @@ func (s *SQLite) RemoveSeat(ctx context.Context, name string, liveSince time.Tim
 	if st.Held {
 		return fmt.Errorf("%w: seat %q is held by %s/%s, which is still running", bus.ErrConflict, name, st.Agent, st.Session)
 	}
-	if st.Waiting > 0 {
-		return fmt.Errorf("%w: seat %q has %d message(s) waiting", bus.ErrConflict, name, st.Waiting)
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM seats WHERE name = ?`, name)
-	return err
+	return fmt.Errorf("%w: seat %q has messages waiting or not yet confirmed", bus.ErrConflict, name)
 }

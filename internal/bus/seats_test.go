@@ -460,8 +460,12 @@ func TestAddedSeatHoldsMailForItsFirstHolder(t *testing.T) {
 	}
 	report(t, b, "agy", "a1", "vox", bus.TierTurn, time.Now())
 	claim(t, b, "agy", "a1", "vox-canvas")
-	if got := take(t, b, "agy", "a1"); len(got) != 1 {
+	got := take(t, b, "agy", "a1")
+	if len(got) != 1 {
 		t.Fatalf("first holder got %v", contents(got))
+	}
+	if err := b.Ack(ctx, "agy", got[0].ID); err != nil {
+		t.Fatal(err)
 	}
 	if err := b.RemoveSeat(ctx, "vox-canvas"); !errors.Is(err, bus.ErrConflict) {
 		t.Fatalf("remove while held: err = %v", err)
@@ -474,5 +478,45 @@ func TestAddedSeatHoldsMailForItsFirstHolder(t *testing.T) {
 	}
 	if _, err := b.Send(ctx, "claude", bus.SendInput{To: "vox-canvas", Content: "gone"}); !errors.Is(err, bus.ErrNotFound) {
 		t.Fatalf("send to removed seat: err = %v", err)
+	}
+}
+
+// A seat whose mail a session took and never confirmed can't be removed,
+// even after that session gave the seat up.
+func TestUnconfirmedMailKeepsASeat(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	now := time.Now()
+	report(t, b, "claude", "c1", "sender", bus.TierPush, now)
+	report(t, b, "claude", "c2", "holder", bus.TierPush, now)
+	claim(t, b, "claude", "c2", "arlabs")
+	send(t, b, "claude", bus.SendInput{To: "arlabs", Content: "x", FromSession: "c1"})
+	if got := take(t, b, "claude", "c2"); len(got) != 1 { // leased, not confirmed
+		t.Fatalf("holder got %v", contents(got))
+	}
+	if _, err := b.ReleaseSeat(ctx, "claude", "c2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveSeat(ctx, "arlabs"); !errors.Is(err, bus.ErrConflict) {
+		t.Fatalf("remove with unconfirmed mail: err = %v", err)
+	}
+}
+
+// Mail can't be stored for a seat that no longer exists.
+func TestNoMailForARemovedSeat(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	if _, err := b.AddSeat(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	err := st.InsertMessage(ctx, bus.Message{ID: "m1", ThreadID: "t1", From: "claude", ToSeat: "gone", Content: "x", Status: bus.StatusQueued, CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.InsertMessage(ctx, bus.Message{ID: "m2", ThreadID: "t1", From: "claude", ToSeat: "never", Content: "x", Status: bus.StatusQueued, CreatedAt: time.Now()})
+	if !errors.Is(err, bus.ErrNotFound) {
+		t.Fatalf("insert for a missing seat: err = %v", err)
 	}
 }
