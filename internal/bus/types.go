@@ -309,8 +309,10 @@ type Store interface {
 	// Settle moves a claimed message addressed to agent to delivered (ok) or
 	// back to queued. It reports whether anything changed.
 	Settle(ctx context.Context, id, agent string, ok bool, at time.Time) (bool, error)
-	// MarkReplied records that agent answered the message.
-	MarkReplied(ctx context.Context, id, agent string) error
+	// MarkReplied records that agent answered the message: as its
+	// recipient, or, with seat set, as the holder of the seat it went to. It
+	// reports whether anything changed.
+	MarkReplied(ctx context.Context, id, agent, seat string) (bool, error)
 	// ReleaseOutbound requeues work Deliverers had in progress when the bus
 	// stopped.
 	ReleaseOutbound(ctx context.Context) error

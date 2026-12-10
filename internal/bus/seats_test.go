@@ -408,3 +408,25 @@ func TestAgentAddressesWinOverSeats(t *testing.T) {
 		t.Fatalf("m = %+v", m)
 	}
 }
+
+// A new holder answering a seat message it never took marks it answered, so
+// it isn't delivered again.
+func TestSuccessorsAnswerSettlesTheSeatMessage(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	addAgent(t, st, "agy", nil)
+	now := time.Now()
+	report(t, b, "claude", "c1", "sender", bus.TierPush, now)
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, now)
+	claim(t, b, "agy", "a1", "ceo")
+	q := send(t, b, "claude", bus.SendInput{To: "ceo", Content: "q", FromSession: "c1"})
+	send(t, b, "agy", bus.SendInput{InReplyTo: q.ID, Content: "a", FromSession: "a1"})
+	got, err := st.GetMessage(ctx, q.ID)
+	if err != nil || got.Status != bus.StatusReplied || got.To != "agy" {
+		t.Fatalf("question = %+v, %v", got, err)
+	}
+	if again := take(t, b, "agy", "a1"); len(again) != 0 {
+		t.Fatalf("answered message delivered again: %v", contents(again))
+	}
+}

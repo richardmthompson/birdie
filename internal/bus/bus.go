@@ -389,9 +389,9 @@ func (b *Bus) Send(ctx context.Context, from string, in SendInput) (Message, err
 	}
 	b.emitMessage(StatusQueued, m, "", "")
 	if parent.ID != "" {
-		if err := b.store.MarkReplied(ctx, parent.ID, from); err != nil {
+		if changed, err := b.store.MarkReplied(ctx, parent.ID, from, fromSeat); err != nil {
 			b.log.Error("mark replied", "id", parent.ID, "err", err)
-		} else if parent.To == from && parent.Status != StatusFailed {
+		} else if changed {
 			b.emitMessage(StatusReplied, parent, "", "")
 		}
 	}

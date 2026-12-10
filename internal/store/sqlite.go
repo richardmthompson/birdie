@@ -122,6 +122,12 @@ func Open(path string) (*SQLite, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
+	// After addColumns, which gives older databases the column. It lets a
+	// session's inbox find its seat's mail without reading every message.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS messages_seat ON messages(to_seat, status, seq)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate %s: %w", path, err)
+	}
 	if err := recordThreads(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
@@ -461,7 +467,9 @@ func inboxWhere(f bus.ClaimFilter, now time.Time) (string, []any) {
 	// Mail to a seat goes to the session holding the seat when it is taken,
 	// and to nobody else: not the agent's default, not a former holder, and
 	// not a receiver that names no session.
-	q += ` AND ((m.recipient = ? AND m.to_seat = ''`
+	// The + keeps SQLite on messages_inbox for this half: to_seat = '' holds
+	// for nearly every message, so messages_seat would read them all.
+	q += ` AND ((m.recipient = ? AND +m.to_seat = ''`
 	args = append(args, f.Agent)
 	if f.Session != "" {
 		if f.Unpinned {
@@ -590,10 +598,19 @@ func (s *SQLite) Settle(ctx context.Context, id, agent string, ok bool, at time.
 	return n > 0, err
 }
 
-func (s *SQLite) MarkReplied(ctx context.Context, id, agent string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE messages SET status = 'replied', lease_until = 0,
-		delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND recipient = ? AND status != 'failed'`, time.Now().UnixMilli(), id, agent)
-	return err
+func (s *SQLite) MarkReplied(ctx context.Context, id, agent, seat string) (bool, error) {
+	// A seat's holder answers for the seat, whether or not it took the
+	// message itself; it becomes the message's recipient if none was yet.
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET status = 'replied', lease_until = 0,
+		delivered_at = COALESCE(delivered_at, ?),
+		recipient = CASE WHEN ? != '' AND to_seat = ? THEN ? ELSE recipient END
+		WHERE id = ? AND status != 'failed' AND (recipient = ? OR (? != '' AND to_seat = ?))`,
+		time.Now().UnixMilli(), seat, seat, agent, id, agent, seat, seat)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *SQLite) ReleaseOutbound(ctx context.Context) error {
