@@ -341,6 +341,13 @@ type Store interface {
 	GetSeat(ctx context.Context, name string, liveSince time.Time) (Seat, error)
 	// SeatOf is the seat session of agent holds, or "".
 	SeatOf(ctx context.Context, agent, session string) (string, error)
+	// AddSeat records a seat nobody holds yet, so messages to it wait for its
+	// first holder. It reports whether the seat is new; an agent's name is
+	// refused (ErrInvalid).
+	AddSeat(ctx context.Context, name string) (bool, error)
+	// RemoveSeat forgets a seat. It refuses while a running session holds it
+	// or messages wait for it (ErrConflict).
+	RemoveSeat(ctx context.Context, name string, liveSince time.Time) error
 	// ListSeats returns every seat by name.
 	ListSeats(ctx context.Context, liveSince time.Time) ([]Seat, error)
 

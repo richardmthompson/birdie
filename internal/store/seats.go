@@ -128,3 +128,40 @@ func (s *SQLite) CountSentToSeat(ctx context.Context, from, fromSession, seat st
 		from, fromSession, seat, since.UnixMilli()).Scan(&n)
 	return n, err
 }
+
+func (s *SQLite) AddSeat(ctx context.Context, name string) (bool, error) {
+	// Agents and seats share one set of names, so an address is never both.
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO seats (name) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM agents WHERE name = ?)
+		 ON CONFLICT(name) DO NOTHING`, name, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	var isAgent bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE name = ?)`, name).Scan(&isAgent); err != nil {
+		return false, err
+	}
+	if isAgent {
+		return false, fmt.Errorf("%w: %q is an agent's name, so it can't be a seat", bus.ErrInvalid, name)
+	}
+	return false, nil
+}
+
+func (s *SQLite) RemoveSeat(ctx context.Context, name string, liveSince time.Time) error {
+	st, err := s.GetSeat(ctx, name, liveSince)
+	if err != nil {
+		return err
+	}
+	if st.Held {
+		return fmt.Errorf("%w: seat %q is held by %s/%s, which is still running", bus.ErrConflict, name, st.Agent, st.Session)
+	}
+	if st.Waiting > 0 {
+		return fmt.Errorf("%w: seat %q has %d message(s) waiting", bus.ErrConflict, name, st.Waiting)
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM seats WHERE name = ?`, name)
+	return err
+}

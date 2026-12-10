@@ -50,6 +50,28 @@ func (b *Bus) ReleaseSeat(ctx context.Context, agent, session, name string) (str
 	return name, nil
 }
 
+// AddSeat records a seat before anyone claims it, so messages to it wait for
+// its first holder instead of being refused as an unknown name.
+func (b *Bus) AddSeat(ctx context.Context, name string) (bool, error) {
+	if !ValidName(name) {
+		return false, fmt.Errorf("%w: bad seat name %q (lowercase letters, digits, '.', '_' and '-')", ErrInvalid, name)
+	}
+	added, err := b.store.AddSeat(ctx, name)
+	if added {
+		b.emit(Event{Kind: "seat", Type: "added", Name: name})
+	}
+	return added, err
+}
+
+// RemoveSeat forgets a seat that nobody holds and nothing waits for.
+func (b *Bus) RemoveSeat(ctx context.Context, name string) error {
+	if err := b.store.RemoveSeat(ctx, name, time.Now().Add(-SessionTTL)); err != nil {
+		return err
+	}
+	b.emit(Event{Kind: "seat", Type: "removed", Name: name})
+	return nil
+}
+
 // FreeSeat frees a seat whoever holds it, for people clearing a stuck one.
 func (b *Bus) FreeSeat(ctx context.Context, name string) (bool, error) {
 	ok, err := b.store.ReleaseSeat(ctx, name, "", "")

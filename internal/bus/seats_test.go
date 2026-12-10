@@ -430,3 +430,49 @@ func TestSuccessorsAnswerSettlesTheSeatMessage(t *testing.T) {
 		t.Fatalf("answered message delivered again: %v", contents(again))
 	}
 }
+
+// A seat added before anyone claims it holds messages for its first holder,
+// while a name that is neither agent nor seat is still refused.
+func TestAddedSeatHoldsMailForItsFirstHolder(t *testing.T) {
+	ctx := context.Background()
+	b, st := newBus(t)
+	addAgent(t, st, "claude", nil)
+	addAgent(t, st, "agy", nil)
+	report(t, b, "claude", "c1", "sender", bus.TierPush, time.Now())
+	if added, err := b.AddSeat(ctx, "vox-canvas"); err != nil || !added {
+		t.Fatalf("add: %v, %v", added, err)
+	}
+	if added, err := b.AddSeat(ctx, "vox-canvas"); err != nil || added {
+		t.Fatalf("add again: %v, %v", added, err)
+	}
+	if _, err := b.AddSeat(ctx, "agy"); !errors.Is(err, bus.ErrInvalid) {
+		t.Fatalf("add an agent's name: err = %v", err)
+	}
+	m := send(t, b, "claude", bus.SendInput{To: "vox-canvas", Content: "first", FromSession: "c1"})
+	if !strings.HasPrefix(m.Note, "held:") {
+		t.Fatalf("note = %q", m.Note)
+	}
+	if _, err := b.Send(ctx, "claude", bus.SendInput{To: "vox-canvsa", Content: "typo"}); !errors.Is(err, bus.ErrNotFound) {
+		t.Fatalf("typo: err = %v", err)
+	}
+	if err := b.RemoveSeat(ctx, "vox-canvas"); !errors.Is(err, bus.ErrConflict) {
+		t.Fatalf("remove with mail waiting: err = %v", err)
+	}
+	report(t, b, "agy", "a1", "vox", bus.TierTurn, time.Now())
+	claim(t, b, "agy", "a1", "vox-canvas")
+	if got := take(t, b, "agy", "a1"); len(got) != 1 {
+		t.Fatalf("first holder got %v", contents(got))
+	}
+	if err := b.RemoveSeat(ctx, "vox-canvas"); !errors.Is(err, bus.ErrConflict) {
+		t.Fatalf("remove while held: err = %v", err)
+	}
+	if _, err := b.ReleaseSeat(ctx, "agy", "a1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveSeat(ctx, "vox-canvas"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := b.Send(ctx, "claude", bus.SendInput{To: "vox-canvas", Content: "gone"}); !errors.Is(err, bus.ErrNotFound) {
+		t.Fatalf("send to removed seat: err = %v", err)
+	}
+}
