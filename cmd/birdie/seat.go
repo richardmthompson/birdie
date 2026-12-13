@@ -12,7 +12,7 @@ import (
 	"birdie/internal/bus"
 )
 
-const seatUsage = "usage: birdie seat list | claim SEAT --as AGENT --session ID | free SEAT"
+const seatUsage = "usage: birdie seat list | add SEAT... | rm SEAT | claim SEAT --as AGENT --session ID | free SEAT"
 
 // seatCmd lists seats or frees a stuck one.
 func seatCmd(ctx context.Context, b *bus.Bus, w io.Writer, args []string) error {
@@ -26,6 +26,31 @@ func seatCmd(ctx context.Context, b *bus.Bus, w io.Writer, args []string) error 
 			return err
 		}
 		return printSeats(w, seats, time.Now())
+	case "add":
+		if len(args) < 2 {
+			return errors.New("usage: birdie seat add SEAT...")
+		}
+		for _, name := range args[1:] {
+			added, err := b.AddSeat(ctx, name)
+			if err != nil {
+				return err
+			}
+			if added {
+				fmt.Fprintf(w, "%s: added; messages to it wait until a session claims it\n", name)
+			} else {
+				fmt.Fprintf(w, "%s: already a seat\n", name)
+			}
+		}
+		return nil
+	case "rm":
+		if len(args) != 2 {
+			return errors.New("usage: birdie seat rm SEAT")
+		}
+		if err := b.RemoveSeat(ctx, args[1]); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "%s: removed\n", args[1])
+		return nil
 	case "free":
 		if len(args) != 2 {
 			return errors.New("usage: birdie seat free SEAT")
