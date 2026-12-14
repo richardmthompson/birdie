@@ -398,6 +398,9 @@ func setupClaude(r *setupRun) error {
 	if _, err := exec.LookPath("claude"); err != nil {
 		return fmt.Errorf("the claude command isn't on PATH: %w", err)
 	}
+	if err := r.claudeSettings(filepath.Join(dir, "settings.json")); err != nil {
+		return err
+	}
 	r.say("update the birdie MCP server in Claude Code's user config")
 	if r.dry {
 		return nil
@@ -416,6 +419,101 @@ func setupClaude(r *setupRun) error {
 		return fmt.Errorf("claude mcp add: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// claudeSettings adds birdie's hooks to Claude Code's user settings, or takes
+// them out, keeping everything else. They name a session after its seat.
+func (r *setupRun) claudeSettings(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	root := map[string]any{}
+	if len(strings.TrimSpace(string(b))) > 0 {
+		if err := json.Unmarshal(b, &root); err != nil {
+			return fmt.Errorf("can't read %s as JSON: %w", path, err)
+		}
+		if root == nil {
+			root = map[string]any{}
+		}
+	}
+	changed, err := claudeHooks(root, r.exe, r.agent, r.remove)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if !changed {
+		return nil
+	}
+	// Keep commands such as "a && b" as written, not as \u0026.
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return err
+	}
+	return r.write(path, buf.String())
+}
+
+// claudeHooks puts birdie's SessionStart and UserPromptSubmit hooks in
+// settings, replacing any it put there before, or with remove takes them out.
+// Other hooks stay. It says whether anything changed.
+func claudeHooks(settings map[string]any, exe, agent string, remove bool) (bool, error) {
+	hooks, ok := settings["hooks"].(map[string]any)
+	if !ok {
+		if settings["hooks"] != nil {
+			return false, errors.New(`"hooks" isn't an object`)
+		}
+		hooks = map[string]any{}
+	}
+	before, _ := json.Marshal(hooks)
+	for hookName, event := range map[string]string{"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"} {
+		old, ok := hooks[event].([]any)
+		if !ok && hooks[event] != nil {
+			return false, fmt.Errorf("hooks.%s isn't a list", event)
+		}
+		var groups []any
+		for _, g := range old {
+			if !isBirdieClaudeHook(g) {
+				groups = append(groups, g)
+			}
+		}
+		if !remove {
+			groups = append(groups, map[string]any{"hooks": []any{map[string]any{
+				"type":    "command",
+				"command": fmt.Sprintf("%s hook claude %s --as %s", hookQuote(exe), hookName, hookQuote(agent)),
+				"timeout": 10,
+			}}})
+		}
+		if len(groups) == 0 {
+			delete(hooks, event)
+		} else {
+			hooks[event] = groups
+		}
+	}
+	after, _ := json.Marshal(hooks)
+	if string(before) == string(after) {
+		return false, nil
+	}
+	if len(hooks) == 0 {
+		delete(settings, "hooks")
+	} else {
+		settings["hooks"] = hooks
+	}
+	return true, nil
+}
+
+// isBirdieClaudeHook says whether a Claude Code hook group runs birdie's hook.
+func isBirdieClaudeHook(group any) bool {
+	g, _ := group.(map[string]any)
+	list, _ := g["hooks"].([]any)
+	for _, h := range list {
+		m, _ := h.(map[string]any)
+		if cmd, _ := m["command"].(string); strings.Contains(cmd, " hook claude ") {
+			return true
+		}
+	}
+	return false
 }
 
 func setupCodex(r *setupRun) error {

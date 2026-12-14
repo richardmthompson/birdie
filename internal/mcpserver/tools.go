@@ -121,6 +121,7 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 
 	var out any
 	var err error
+	var note string // said after the result
 	switch p.Name {
 	case "send_message":
 		meta := map[string]string{}
@@ -192,7 +193,13 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		if s.c.Session() == "" {
 			return toolText("This connection isn't tied to a running session, so it can't hold a seat.", true), nil
 		}
-		out, err = s.c.ClaimSeat(ctx, a.Seat)
+		var st bus.Seat
+		if st, err = s.c.ClaimSeat(ctx, a.Seat); err == nil {
+			out = st
+			if n, ok := s.currentHost().(seatNamer); ok {
+				note = n.SeatNameNote(st.Name)
+			}
+		}
 	case "release_seat":
 		var name string
 		name, err = s.c.ReleaseSeat(ctx)
@@ -208,6 +215,9 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	text := string(b)
+	if note != "" {
+		text += "\n\n" + note
+	}
 	if p.Name != "check_inbox" && p.Name != "wait_for_reply" {
 		text += s.unreadNotice(ctx)
 	}
