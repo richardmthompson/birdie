@@ -543,3 +543,30 @@ func TestConcurrentClaimSeatWaitsForMigration(t *testing.T) {
 		t.Fatalf("expected explicit ceo claim to win after migration, got seats = %+v", seats)
 	}
 }
+
+// If initial session registration fails, check_inbox must return an error rather
+// than polling with an empty session id and consuming another session's mail.
+func TestFailedInitialRegistrationBlocksSessionScopedTools(t *testing.T) {
+	var failRegister atomic.Bool
+	failRegister.Store(true)
+	h := &fakeHost{tier: bus.TierPull, pushed: make(chan bus.Message, 1)}
+	h.setID("sess-unregistered")
+	s, _ := setupHostWrapped(t, h, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failRegister.Load() && r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/sessions/") {
+				http.Error(w, "bus unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	res := s.call("tools/call", map[string]any{"name": "check_inbox", "arguments": map[string]any{}})
+	if isErr, _ := res["isError"].(bool); !isErr {
+		t.Fatalf("expected check_inbox to fail when session registration failed, got: %v", res)
+	}
+	failRegister.Store(false)
+	res = s.call("tools/call", map[string]any{"name": "check_inbox", "arguments": map[string]any{}})
+	if isErr, _ := res["isError"].(bool); isErr {
+		t.Fatalf("expected check_inbox to succeed after recovery, got: %v", res)
+	}
+}

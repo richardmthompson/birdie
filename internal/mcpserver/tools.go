@@ -111,7 +111,12 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		}
 		// Block behind any in-flight migration and sync if the host learned
 		// the real conversation (or has a pending proc-* carry) since the last beat.
-		s.ensureSessionSynced(ctx, h, h.Tier() != tier)
+		if err := s.ensureSessionSynced(ctx, h, h.Tier() != tier); err != nil {
+			switch p.Name {
+			case "send_message", "check_inbox", "wait_for_reply", "claim_seat", "release_seat":
+				return toolText("couldn't register this session with birdie: "+err.Error(), true), nil
+			}
+		}
 	}
 	var a toolArgs
 	if len(p.Arguments) > 0 {
@@ -193,7 +198,10 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 	case "claim_seat":
 		s.syncMu.Lock()
 		if h := s.currentHost(); h != nil && (h.Session().ID != s.syncedID || s.pendingFrom != "") {
-			s.syncSessionLocked(ctx, h)
+			if err := s.syncSessionLocked(ctx, h); err != nil {
+				s.syncMu.Unlock()
+				return toolText("couldn't register this session with birdie: "+err.Error(), true), nil
+			}
 		}
 		if s.c.Session() == "" {
 			s.syncMu.Unlock()
@@ -215,7 +223,10 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 	case "release_seat":
 		s.syncMu.Lock()
 		if h := s.currentHost(); h != nil && (h.Session().ID != s.syncedID || s.pendingFrom != "") {
-			s.syncSessionLocked(ctx, h)
+			if err := s.syncSessionLocked(ctx, h); err != nil {
+				s.syncMu.Unlock()
+				return toolText("couldn't register this session with birdie: "+err.Error(), true), nil
+			}
 		}
 		var name string
 		name, err = s.c.ReleaseSeat(ctx)

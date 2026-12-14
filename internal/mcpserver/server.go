@@ -30,6 +30,7 @@ const (
 	defaultProtocol = "2025-06-18"
 	pollWait        = 50 * time.Second
 	maxReplyWait    = 10 * time.Minute
+	syncTimeout     = 5 * time.Second
 )
 
 var supportedProtocols = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
@@ -276,13 +277,15 @@ func (s *Server) pushing() bool { return s.tier() == bus.TierPush }
 
 // ensureSessionSynced blocks until any in-flight session migration finishes
 // and syncs immediately if the host's id, tier, or pending proc-* seat carry
-// hasn't settled yet.
-func (s *Server) ensureSessionSynced(ctx context.Context, h Host, tierChanged bool) {
+// hasn't settled yet. Returns an error if the intended session identity could
+// not be established, so session-scoped tools never run unscoped or stale.
+func (s *Server) ensureSessionSynced(ctx context.Context, h Host, tierChanged bool) error {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	if tierChanged || h.Session().ID != s.syncedID || s.pendingFrom != "" {
-		s.syncSessionLocked(ctx, h)
+		return s.syncSessionLocked(ctx, h)
 	}
+	return nil
 }
 
 // syncSession makes the client act for the host's current conversation and
@@ -290,14 +293,17 @@ func (s *Server) ensureSessionSynced(ctx context.Context, h Host, tierChanged bo
 func (s *Server) syncSession(ctx context.Context, h Host) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
-	s.syncSessionLocked(ctx, h)
+	_ = s.syncSessionLocked(ctx, h)
 }
 
 // syncSessionLocked requires s.syncMu. If the bridge previously claimed a seat
 // under its temporary proc-<pid> fallback before learning the real conversation
 // id, that seat is carried over and retried on subsequent calls/heartbeats if
 // any step fails transiently.
-func (s *Server) syncSessionLocked(ctx context.Context, h Host) {
+func (s *Server) syncSessionLocked(ctx context.Context, h Host) error {
+	syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+	defer cancel()
+
 	info := h.Session()
 	old := s.c.Session()
 
@@ -306,12 +312,12 @@ func (s *Server) syncSessionLocked(ctx context.Context, h Host) {
 	}
 
 	if s.pendingFrom != "" && info.ID != "" && !strings.HasPrefix(info.ID, "proc-") {
-		seats, err := s.c.Seats(ctx)
+		seats, err := s.c.Seats(syncCtx)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.log.Printf("seats before carry: %v", err)
 			}
-			return
+			return err
 		}
 		var carrySeat string
 		for _, st := range seats {
@@ -320,52 +326,53 @@ func (s *Server) syncSessionLocked(ctx context.Context, h Host) {
 				break
 			}
 		}
-		if err := s.c.EndSession(ctx, s.pendingFrom); err != nil {
+		if err := s.c.EndSession(syncCtx, s.pendingFrom); err != nil {
 			if ctx.Err() == nil {
 				s.log.Printf("end session: %v", err)
 			}
-			return
+			return err
 		}
-		if err := s.c.ReportSession(ctx, info.ID, bus.SessionInput{
+		if err := s.c.ReportSession(syncCtx, info.ID, bus.SessionInput{
 			Name: info.Name, Cwd: info.Cwd, Branch: gitBranch(info.Cwd), Tier: s.tier(), State: info.State, ActiveAt: info.ActiveAt,
 		}); err != nil {
 			if ctx.Err() == nil {
 				s.log.Printf("report session: %v", err)
 			}
-			return
+			return err
 		}
 		s.c.SetSession(info.ID)
 		if carrySeat != "" {
-			if _, err := s.c.ClaimSeat(ctx, carrySeat); err != nil {
+			if _, err := s.c.ClaimSeat(syncCtx, carrySeat); err != nil {
 				if ctx.Err() == nil {
 					s.log.Printf("carry seat %s: %v", carrySeat, err)
 				}
-				return
+				return err
 			}
 		}
 		s.pendingFrom = ""
 		s.syncedID = info.ID
-		return
+		return nil
 	}
 
 	if old != "" && old != info.ID {
-		if err := s.c.EndSession(ctx, old); err != nil {
+		if err := s.c.EndSession(syncCtx, old); err != nil {
 			s.log.Printf("end session: %v", err)
 		}
 	}
-	err := s.c.ReportSession(ctx, info.ID, bus.SessionInput{
+	err := s.c.ReportSession(syncCtx, info.ID, bus.SessionInput{
 		Name: info.Name, Cwd: info.Cwd, Branch: gitBranch(info.Cwd), Tier: s.tier(), State: info.State, ActiveAt: info.ActiveAt,
 	})
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.Printf("report session: %v", err)
 		}
-		return
+		return err
 	}
 	if old != info.ID {
 		s.c.SetSession(info.ID)
 	}
 	s.syncedID = info.ID
+	return nil
 }
 
 func (s *Server) reportLoop(ctx context.Context, h Host) {
@@ -399,8 +406,8 @@ func (s *Server) endSession() {
 // while the session can't be pushed to, so messages stay for check_inbox.
 func (s *Server) pump(ctx context.Context) {
 	for ctx.Err() == nil {
-		if !s.pushing() {
-			pause(ctx, 5*time.Second)
+		if !s.pushing() || (s.currentHost() != nil && s.c.Session() == "") {
+			pause(ctx, 2*time.Second)
 			continue
 		}
 		msgs, err := s.c.Inbox(ctx, "", pollWait)
