@@ -33,3 +33,12 @@ func TestAntigravityHook(t *testing.T) {
 		t.Error("unknown event accepted")
 	}
 }
+
+func TestClaudeTitleOutput(t *testing.T) {
+	if got := claudeTitleOutput("user-prompt-submit", "vox-canvas"); got != `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","sessionTitle":"vox-canvas"}}` {
+		t.Errorf("user-prompt-submit output = %s", got)
+	}
+	if got := claudeTitleOutput("session-start", "ceo"); got != `{"hookSpecificOutput":{"hookEventName":"SessionStart","sessionTitle":"ceo"}}` {
+		t.Errorf("session-start output = %s", got)
+	}
+}

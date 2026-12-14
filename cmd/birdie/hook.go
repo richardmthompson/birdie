@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"birdie/internal/adapter"
 	"birdie/internal/bus"
+	"birdie/internal/client"
 	"birdie/internal/mcpserver"
 )
 
@@ -22,17 +24,21 @@ import (
 func hook(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	c, _, pos, err := agentClient(fs, args)
+	c, agent, pos, err := agentClient(fs, args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "birdie hook:", err)
 		return nil
 	}
-	usage := "birdie hook: usage: birdie hook grok post-tool-use|stop --as NAME, or birdie hook antigravity pre-invocation|stop --as NAME"
+	usage := "birdie hook: usage: birdie hook grok post-tool-use|stop --as NAME, birdie hook antigravity pre-invocation|stop --as NAME, or birdie hook claude session-start|user-prompt-submit --as NAME"
 	if len(pos) != 2 {
 		fmt.Fprintln(os.Stderr, usage)
 		return nil
 	}
 	input, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if pos[0] == "claude" {
+		claudeHook(ctx, c, agent, pos[1], input)
+		return nil
+	}
 	var session, cwd string
 	var output func(event, text string) (string, error)
 	switch pos[0] {
@@ -84,6 +90,51 @@ func hook(ctx context.Context, args []string) error {
 		}
 	}
 	return nil
+}
+
+// claudeHookInput is the part of a Claude Code SessionStart or
+// UserPromptSubmit hook's input that naming needs.
+type claudeHookInput struct {
+	SessionID    string `json:"session_id"`
+	SessionTitle string `json:"session_title"`
+}
+
+// claudeHookEvents maps the hook names setup uses to Claude Code's.
+var claudeHookEvents = map[string]string{"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
+
+// claudeHook names a Claude Code session after the seat it holds. Claude Code
+// takes a new name only from these hooks, so a seat claimed during a turn
+// names the session at its next prompt. Messages reach Claude Code another
+// way, through its inbox socket, so this hook only names.
+func claudeHook(ctx context.Context, c *client.Client, agent, event string, input []byte) {
+	var in claudeHookInput
+	json.Unmarshal(input, &in)
+	if in.SessionID == "" || claudeHookEvents[event] == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	seats, err := c.Seats(ctx)
+	if err != nil {
+		return
+	}
+	for _, st := range seats {
+		if !st.Held || st.Agent != agent || st.Session != in.SessionID {
+			continue
+		}
+		if cmp.Or(in.SessionTitle, mcpserver.ClaudeSessionName(in.SessionID)) != st.Name {
+			fmt.Println(claudeTitleOutput(event, st.Name))
+		}
+		return
+	}
+}
+
+// claudeTitleOutput is the hook answer that renames the session, as /rename does.
+func claudeTitleOutput(event, title string) string {
+	b, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
+		"hookEventName": claudeHookEvents[event], "sessionTitle": title,
+	}})
+	return string(b)
 }
 
 type grokHookInput struct {
