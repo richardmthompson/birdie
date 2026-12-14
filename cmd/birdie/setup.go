@@ -474,7 +474,7 @@ func claudeHooks(settings map[string]any, exe, agent string, remove bool) (bool,
 		}
 		var groups []any
 		for _, g := range old {
-			if !isBirdieClaudeHook(g) {
+			if g = withoutBirdieClaudeHooks(g); g != nil {
 				groups = append(groups, g)
 			}
 		}
@@ -503,17 +503,37 @@ func claudeHooks(settings map[string]any, exe, agent string, remove bool) (bool,
 	return true, nil
 }
 
-// isBirdieClaudeHook says whether a Claude Code hook group runs birdie's hook.
-func isBirdieClaudeHook(group any) bool {
-	g, _ := group.(map[string]any)
-	list, _ := g["hooks"].([]any)
+// withoutBirdieClaudeHooks takes birdie's hooks out of a Claude Code hook
+// group, keeping its other hooks and fields. It returns nil when nothing is
+// left of a group that held birdie's.
+func withoutBirdieClaudeHooks(group any) any {
+	g, ok := group.(map[string]any)
+	if !ok {
+		return group
+	}
+	list, ok := g["hooks"].([]any)
+	if !ok {
+		return group
+	}
+	var kept []any
 	for _, h := range list {
 		m, _ := h.(map[string]any)
-		if cmd, _ := m["command"].(string); strings.Contains(cmd, " hook claude ") {
-			return true
+		if cmd, _ := m["command"].(string); !strings.Contains(cmd, " hook claude ") {
+			kept = append(kept, h)
 		}
 	}
-	return false
+	if len(kept) == len(list) {
+		return group
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(g))
+	for k, v := range g {
+		out[k] = v
+	}
+	out["hooks"] = kept
+	return out
 }
 
 func setupCodex(r *setupRun) error {

@@ -39,6 +39,16 @@ func TestClaudeHooksKeepOthers(t *testing.T) {
 	}
 }
 
+func TestClaudeHooksKeepSharedGroup(t *testing.T) {
+	var settings map[string]any
+	json.Unmarshal([]byte(`{"hooks":{"UserPromptSubmit":[{"matcher":"m","hooks":[{"type":"command","command":"other.sh"},{"type":"command","command":"'/old/birdie' hook claude user-prompt-submit --as 'claude'"}]}]}}`), &settings)
+	claudeHooks(settings, "/bin/birdie", "claude", true)
+	b, _ := json.Marshal(settings)
+	if want := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"other.sh","type":"command"}],"matcher":"m"}]}}`; string(b) != want {
+		t.Errorf("removing from a shared group left %s, want %s", b, want)
+	}
+}
+
 func TestClaudeHooksRefuseOddSettings(t *testing.T) {
 	for _, in := range []string{`{"hooks":[]}`, `{"hooks":{"UserPromptSubmit":"x"}}`} {
 		var settings map[string]any

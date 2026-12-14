@@ -43,13 +43,14 @@ func ClaudeHooked() bool {
 		return false
 	}
 	var s struct {
-		Hooks map[string][]struct {
+		DisableAllHooks bool `json:"disableAllHooks"`
+		Hooks           map[string][]struct {
 			Hooks []struct {
 				Command string `json:"command"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
-	if json.Unmarshal(b, &s) != nil {
+	if json.Unmarshal(b, &s) != nil || s.DisableAllHooks {
 		return false
 	}
 	for _, group := range s.Hooks["UserPromptSubmit"] {

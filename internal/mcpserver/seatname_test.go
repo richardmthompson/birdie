@@ -17,6 +17,10 @@ func TestSeatNameNotes(t *testing.T) {
 	if note := (&claudeHost{}).SeatNameNote("vox-canvas"); !strings.Contains(note, "vox-canvas") {
 		t.Errorf("with the hook, note = %q", note)
 	}
+	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"disableAllHooks":true,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/bin/birdie' hook claude user-prompt-submit --as 'claude'"}]}]}}`), 0o600)
+	if note := (&claudeHost{}).SeatNameNote("vox-canvas"); note != "" {
+		t.Errorf("with hooks disabled, claude promised %q", note)
+	}
 	note := (&antigravityHost{}).SeatNameNote("ceo")
 	for _, want := range []string{"UpdateConversation", `"title":"ceo"`, "$ANTIGRAVITY_CONVERSATION_ID", "$ANTIGRAVITY_CSRF_TOKEN"} {
 		if !strings.Contains(note, want) {
