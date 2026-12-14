@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 // seatNamer is a Host whose session can take the name of the seat it holds,
@@ -33,7 +34,7 @@ func (h *claudeHost) NameForSeat(_ context.Context, seat, _ string) string {
 // own conversation id, but its calls act for the root conversation.
 func (h *antigravityHost) NameForSeat(_ context.Context, seat, session string) string {
 	id := `"'"$ANTIGRAVITY_CONVERSATION_ID"'"`
-	if plainID.MatchString(session) {
+	if plainID.MatchString(session) && !strings.HasPrefix(session, "proc-") {
 		id = fmt.Sprintf("%q", session)
 	}
 	body := fmt.Sprintf(`{"conversationId":%s,"annotations":{"title":%q}}`, id, seat)
@@ -75,7 +76,11 @@ var plainID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 // claudeNameHook is the whole command birdie setup writes for a Claude Code
 // hook, and nothing else: a command that only mentions it isn't birdie's.
-var claudeNameHook = regexp.MustCompile(`^(?:'[^']*'|"[^"]*"|\S+) hook claude (?:session-start|user-prompt-submit) --as (?:'[^']*'|"[^"]*"|\S+)$`)
+var claudeNameHook = regexp.MustCompile(`^(?:` + shellWord + `) hook claude (?:session-start|user-prompt-submit) --as (?:` + shellWord + `)$`)
+
+// shellWord is one shell word as setup quotes it: single quotes, with a quote
+// inside written '\'', or double quotes, or bare.
+const shellWord = `'(?:[^']|'\\'')*'|"[^"]*"|\S+`
 
 // IsClaudeNameHook says whether a Claude Code hook command is one birdie setup wrote.
 func IsClaudeNameHook(cmd string) bool { return claudeNameHook.MatchString(cmd) }

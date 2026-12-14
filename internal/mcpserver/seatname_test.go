@@ -28,6 +28,10 @@ func TestSeatNameNotes(t *testing.T) {
 			t.Errorf("antigravity note lacks %s: %s", want, note)
 		}
 	}
+	// Before the bridge knows the conversation, the shell's own id stands in.
+	if note := (&antigravityHost{}).NameForSeat(context.Background(), "ceo", "proc-42"); strings.Contains(note, "proc-42") || !strings.Contains(note, "$ANTIGRAVITY_CONVERSATION_ID") {
+		t.Errorf("process id put in the command: %s", note)
+	}
 	// An id that isn't plain stays out of the shell command.
 	if note := (&antigravityHost{}).NameForSeat(context.Background(), "ceo", "x'; rm -rf ~"); strings.Contains(note, "rm -rf") || !strings.Contains(note, "$ANTIGRAVITY_CONVERSATION_ID") {
 		t.Errorf("odd id put in the command: %s", note)
@@ -41,6 +45,7 @@ func TestIsClaudeNameHook(t *testing.T) {
 		"/bin/birdie hook claude session-start --as claude":                            true,
 		"audit; '/bin/birdie' hook claude user-prompt-submit --as 'claude'; audit-end": false,
 		"echo ' hook claude '": false,
+		`'/Users/Ada O'\''Neil/birdie' hook claude session-start --as 'claude'`: true,
 	} {
 		if got := IsClaudeNameHook(cmd); got != want {
 			t.Errorf("%q: %v", cmd, got)
