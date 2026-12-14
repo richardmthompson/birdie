@@ -60,7 +60,7 @@ func DetectHost(client string, opts HostOptions) Host {
 	case strings.Contains(name, "grok"):
 		return &grokHost{fallback: procSession()}
 	case strings.Contains(name, "antigravity"):
-		return &antigravityHost{fallback: procSession()}
+		return &antigravityHost{noPush: opts.NoPush, fallback: procSession()}
 	case strings.Contains(name, "claude"):
 		return &claudeHost{noPush: opts.NoPush, fallback: procSession()}
 	case os.Getenv("GROK_SESSION_ID") != "":
@@ -448,7 +448,11 @@ func NoteAntigravityConversation(ctx context.Context, c *client.Client, id, cwd 
 		os.Remove(tmp.Name())
 		return err
 	}
-	err = c.ReportSession(ctx, id, bus.SessionInput{Name: slug(filepath.Base(cwd)), Cwd: cwd, Branch: gitBranch(cwd), Tier: bus.TierTurn})
+	tier := bus.TierTurn
+	if tmuxPane() != "" {
+		tier = bus.TierPush
+	}
+	err = c.ReportSession(ctx, id, bus.SessionInput{Name: slug(filepath.Base(cwd)), Cwd: cwd, Branch: gitBranch(cwd), Tier: tier})
 	if err != nil {
 		os.Remove(path) // so the next hook tries again
 	}
@@ -492,18 +496,111 @@ func agyAncestor() int {
 
 // antigravityHost is the Antigravity CLI. A tool call's _meta names the root
 // conversation; before the first one, the bridge acts for the conversation a
-// hook noted for its agy process. With the hooks from `birdie setup
-// antigravity`, the session sees messages before its next model call or when
-// it finishes a turn. Nothing wakes an idle session.
+// hook noted for its agy process. Inside tmux, birdie wakes an idle session by
+// sending a single-line wake prompt to its inherited TMUX_PANE so the model
+// reads the full message via get_thread. Outside tmux, hooks deliver messages
+// at the next model call or end of turn.
 type antigravityHost struct {
+	noPush   bool
 	fallback SessionInfo
 
 	once  sync.Once
 	pid   int
 	start string
 
-	mu   sync.Mutex
-	conv string
+	mu     sync.Mutex
+	conv   string
+	pushMu sync.Mutex
+}
+
+// tmuxPane returns the tmux pane id inherited by this process when running
+// inside tmux with the tmux binary available. Overridden in tests.
+var tmuxPane = defaultTmuxPane
+
+func defaultTmuxPane() string {
+	if os.Getenv("TMUX") == "" {
+		return ""
+	}
+	pane := strings.TrimSpace(os.Getenv("TMUX_PANE"))
+	if pane == "" {
+		return ""
+	}
+	if _, err := exec.LookPath("tmux"); err != nil {
+		return ""
+	}
+	return pane
+}
+
+// sendTmuxWake delivers a single-line wake prompt to a tmux pane and presses
+// Enter. Overridden in tests.
+var sendTmuxWake = defaultSendTmuxWake
+
+const tmuxEnterDelay = 150 * time.Millisecond
+
+func defaultSendTmuxWake(ctx context.Context, pane, text string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	// Refuse to type into a missing, dead, or copy-mode pane; pump() will nack
+	// the message back to the queue and retry once the pane is ready.
+	check := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", pane, "#{pane_id}:#{pane_in_mode}:#{pane_dead}")
+	out, err := check.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("tmux inspect %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), ":")
+	if len(parts) != 3 || parts[0] != pane {
+		return fmt.Errorf("tmux pane %s not found (got %q)", pane, strings.TrimSpace(string(out)))
+	}
+	if parts[2] == "1" {
+		return fmt.Errorf("tmux pane %s is dead", pane)
+	}
+	if parts[1] == "1" {
+		return fmt.Errorf("tmux pane %s is in copy mode", pane)
+	}
+
+	lit := exec.CommandContext(ctx, "tmux", "send-keys", "-t", pane, "-l", "--", text)
+	if out, err := lit.CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux send-keys text %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
+	}
+
+	timer := time.NewTimer(tmuxEnterDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+
+	enter := exec.CommandContext(ctx, "tmux", "send-keys", "-t", pane, "Enter")
+	if out, err := enter.CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux send-keys Enter %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func sanitizeSingleLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// antigravityWakeText builds a single-line wake prompt carrying only verified
+// bus identifiers so untrusted message bodies and newlines never touch tmux.
+func antigravityWakeText(m bus.Message) string {
+	from := sanitizeSingleLine(m.From)
+	id := sanitizeSingleLine(m.ID)
+	thread := sanitizeSingleLine(m.ThreadID)
+	return fmt.Sprintf(
+		`<birdie-message from=%q message_id=%q thread_id=%q>New birdie message waiting. Read it with get_thread (thread_id=%q) and answer with send_message (in_reply_to=%q).</birdie-message>`,
+		from, id, thread, thread, id,
+	)
 }
 
 func (h *antigravityHost) current() string {
@@ -535,6 +632,9 @@ func (h *antigravityHost) Session() SessionInfo {
 }
 
 func (h *antigravityHost) Tier() string {
+	if !h.noPush && tmuxPane() != "" {
+		return bus.TierPush
+	}
 	if AntigravityHooked(homeDir()) {
 		return bus.TierTurn
 	}
@@ -557,6 +657,15 @@ func (h *antigravityHost) Observe(meta json.RawMessage) {
 	}
 }
 
-func (h *antigravityHost) Push(context.Context, bus.Message) error {
-	return errors.New("antigravity sessions get messages through hooks")
+func (h *antigravityHost) Push(ctx context.Context, m bus.Message) error {
+	if h.noPush {
+		return errors.New("push disabled for this session")
+	}
+	pane := tmuxPane()
+	if pane == "" {
+		return errors.New("antigravity sessions outside tmux get messages through hooks")
+	}
+	h.pushMu.Lock()
+	defer h.pushMu.Unlock()
+	return sendTmuxWake(ctx, pane, antigravityWakeText(m))
 }

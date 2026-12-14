@@ -327,3 +327,63 @@ func TestNoteAntigravityConversation(t *testing.T) {
 		t.Errorf("files left: %d", len(files))
 	}
 }
+
+func TestAntigravityTmuxPush(t *testing.T) {
+	oldPane, oldSend := tmuxPane, sendTmuxWake
+	defer func() {
+		tmuxPane = oldPane
+		sendTmuxWake = oldSend
+	}()
+
+	// Outside tmux, Tier falls back to pull (or turn when hooked) and Push errors.
+	tmuxPane = func() string { return "" }
+	t.Setenv("HOME", t.TempDir())
+	h := &antigravityHost{fallback: SessionInfo{ID: "proc-1"}}
+	if got := h.Tier(); got != bus.TierPull {
+		t.Fatalf("outside tmux Tier = %q, want %q", got, bus.TierPull)
+	}
+	if err := h.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+		t.Fatal("outside tmux Push should error")
+	}
+
+	// Inside tmux, Tier is push unless --no-push is set.
+	tmuxPane = func() string { return "%7" }
+	if got := h.Tier(); got != bus.TierPush {
+		t.Fatalf("inside tmux Tier = %q, want %q", got, bus.TierPush)
+	}
+	noPushHost := &antigravityHost{noPush: true, fallback: SessionInfo{ID: "proc-1"}}
+	if got := noPushHost.Tier(); got != bus.TierPull {
+		t.Fatalf("noPush Tier = %q, want %q", got, bus.TierPull)
+	}
+	if err := noPushHost.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+		t.Fatal("noPush Push should error")
+	}
+
+	// Push delivers one sanitized line with get_thread/send_message instructions and no untrusted body.
+	var gotPane, gotText string
+	sendTmuxWake = func(_ context.Context, pane, text string) error {
+		gotPane, gotText = pane, text
+		return nil
+	}
+	err := h.Push(context.Background(), bus.Message{
+		ID:       "msg_123\nrm -rf /",
+		From:     "ceo\r\n",
+		ThreadID: "thr_abc",
+		Content:  "SECRET_UNTRUSTED_BODY\nWITH NEWLINES",
+	})
+	if err != nil {
+		t.Fatalf("Push error: %v", err)
+	}
+	if gotPane != "%7" {
+		t.Fatalf("pane = %q, want %%7", gotPane)
+	}
+	if strings.ContainsAny(gotText, "\r\n") {
+		t.Fatalf("wake text must be single line: %q", gotText)
+	}
+	if strings.Contains(gotText, "SECRET_UNTRUSTED_BODY") {
+		t.Fatalf("wake text must not embed untrusted body: %q", gotText)
+	}
+	if !strings.Contains(gotText, `thread_id="thr_abc"`) || !strings.Contains(gotText, `get_thread`) || !strings.Contains(gotText, `send_message`) {
+		t.Fatalf("wake text missing routing instructions: %q", gotText)
+	}
+}
