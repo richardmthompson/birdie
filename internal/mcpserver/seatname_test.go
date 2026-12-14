@@ -10,21 +10,39 @@ import (
 func TestSeatNameNotes(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	if note := (&claudeHost{}).SeatNameNote("vox-canvas"); note != "" {
+	if note := (&claudeHost{}).SeatNameNote("vox-canvas", ""); note != "" {
 		t.Errorf("without the hook, claude promised %q", note)
 	}
 	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/bin/birdie' hook claude user-prompt-submit --as 'claude'"}]}]}}`), 0o600)
-	if note := (&claudeHost{}).SeatNameNote("vox-canvas"); !strings.Contains(note, "vox-canvas") {
+	if note := (&claudeHost{}).SeatNameNote("vox-canvas", ""); !strings.Contains(note, "vox-canvas") {
 		t.Errorf("with the hook, note = %q", note)
 	}
 	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"disableAllHooks":true,"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/bin/birdie' hook claude user-prompt-submit --as 'claude'"}]}]}}`), 0o600)
-	if note := (&claudeHost{}).SeatNameNote("vox-canvas"); note != "" {
+	if note := (&claudeHost{}).SeatNameNote("vox-canvas", ""); note != "" {
 		t.Errorf("with hooks disabled, claude promised %q", note)
 	}
-	note := (&antigravityHost{}).SeatNameNote("ceo")
-	for _, want := range []string{"UpdateConversation", `"title":"ceo"`, "$ANTIGRAVITY_CONVERSATION_ID", "$ANTIGRAVITY_CSRF_TOKEN"} {
+	note := (&antigravityHost{}).SeatNameNote("ceo", "af98ec06-2b22-49c9-a1a2-27d711a3acb2")
+	for _, want := range []string{"UpdateConversation", `"title":"ceo"`, `"conversationId":"af98ec06-2b22-49c9-a1a2-27d711a3acb2"`, "$ANTIGRAVITY_CSRF_TOKEN"} {
 		if !strings.Contains(note, want) {
 			t.Errorf("antigravity note lacks %s: %s", want, note)
+		}
+	}
+	// An id that isn't plain stays out of the shell command.
+	if note := (&antigravityHost{}).SeatNameNote("ceo", "x'; rm -rf ~"); strings.Contains(note, "rm -rf") || !strings.Contains(note, "$ANTIGRAVITY_CONVERSATION_ID") {
+		t.Errorf("odd id put in the command: %s", note)
+	}
+}
+
+func TestIsClaudeNameHook(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"'/bin/birdie' hook claude user-prompt-submit --as 'claude'":                   true,
+		"'/Users/a b/birdie' hook claude session-start --as 'claude'":                  true,
+		"/bin/birdie hook claude session-start --as claude":                            true,
+		"audit; '/bin/birdie' hook claude user-prompt-submit --as 'claude'; audit-end": false,
+		"echo ' hook claude '": false,
+	} {
+		if got := IsClaudeNameHook(cmd); got != want {
+			t.Errorf("%q: %v", cmd, got)
 		}
 	}
 }

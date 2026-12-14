@@ -197,7 +197,7 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		if st, err = s.c.ClaimSeat(ctx, a.Seat); err == nil {
 			out = st
 			if n, ok := s.currentHost().(seatNamer); ok {
-				note = n.SeatNameNote(st.Name)
+				note = n.SeatNameNote(st.Name, st.Session)
 			}
 		}
 	case "release_seat":

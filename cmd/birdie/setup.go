@@ -518,7 +518,7 @@ func withoutBirdieClaudeHooks(group any) any {
 	var kept []any
 	for _, h := range list {
 		m, _ := h.(map[string]any)
-		if cmd, _ := m["command"].(string); !strings.Contains(cmd, " hook claude ") {
+		if cmd, _ := m["command"].(string); !mcpserver.IsClaudeNameHook(cmd) {
 			kept = append(kept, h)
 		}
 	}

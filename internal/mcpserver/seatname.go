@@ -5,21 +5,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"regexp"
 )
 
 // seatNamer is a Host whose session can take the name of the seat it holds,
 // so people find a session in their agent's list by its role.
 type seatNamer interface {
-	// SeatNameNote is shown to the model once it has claimed seat: what
+	// SeatNameNote is shown to the model once session has claimed seat: what
 	// happens to the session's name, or what to do about it. Empty says
 	// nothing.
-	SeatNameNote(seat string) string
+	SeatNameNote(seat, session string) string
 }
 
 // Claude Code takes a new name only from a hook's sessionTitle, so the
 // birdie hooks that setup adds rename the session at its next prompt.
-func (h *claudeHost) SeatNameNote(seat string) string {
+func (h *claudeHost) SeatNameNote(seat, _ string) string {
 	if !ClaudeHooked() {
 		return ""
 	}
@@ -27,9 +27,15 @@ func (h *claudeHost) SeatNameNote(seat string) string {
 }
 
 // Antigravity renames a conversation through its language server, which only
-// the agent's own shell commands can reach, so the model does it.
-func (h *antigravityHost) SeatNameNote(seat string) string {
-	body := fmt.Sprintf(`{"conversationId":"'"$ANTIGRAVITY_CONVERSATION_ID"'","annotations":{"title":%q}}`, seat)
+// the agent's own shell commands can reach, so the model does it. The
+// conversation named is the one holding the seat: a subagent's shell has its
+// own conversation id, but its calls act for the root conversation.
+func (h *antigravityHost) SeatNameNote(seat, session string) string {
+	id := `"'"$ANTIGRAVITY_CONVERSATION_ID"'"`
+	if plainID.MatchString(session) {
+		id = fmt.Sprintf("%q", session)
+	}
+	body := fmt.Sprintf(`{"conversationId":%s,"annotations":{"title":%q}}`, id, seat)
 	return fmt.Sprintf("Now name this conversation after its seat, so it shows as %s, by running this shell command (Antigravity's conversations API):\n"+
 		`curl -sS -X POST "http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/UpdateConversation" -H "Content-Type: application/json" -H "Connect-Protocol-Version: 1" -H "x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN" -d '%s'`,
 		seat, body)
@@ -55,13 +61,23 @@ func ClaudeHooked() bool {
 	}
 	for _, group := range s.Hooks["UserPromptSubmit"] {
 		for _, h := range group.Hooks {
-			if strings.Contains(h.Command, " hook claude ") {
+			if IsClaudeNameHook(h.Command) {
 				return true
 			}
 		}
 	}
 	return false
 }
+
+// plainID is an id safe to put in a shell command's single-quoted JSON.
+var plainID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+// claudeNameHook is the whole command birdie setup writes for a Claude Code
+// hook, and nothing else: a command that only mentions it isn't birdie's.
+var claudeNameHook = regexp.MustCompile(`^(?:'[^']*'|"[^"]*"|\S+) hook claude (?:session-start|user-prompt-submit) --as (?:'[^']*'|"[^"]*"|\S+)$`)
+
+// IsClaudeNameHook says whether a Claude Code hook command is one birdie setup wrote.
+func IsClaudeNameHook(cmd string) bool { return claudeNameHook.MatchString(cmd) }
 
 // ClaudeSessionName is the name Claude Code gives the running session id, from
 // its registry, or "" when no running process has it.
