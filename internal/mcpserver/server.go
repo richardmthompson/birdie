@@ -60,6 +60,7 @@ type Server struct {
 	Inert  bool
 	hostMu sync.RWMutex
 	host   Host
+	syncMu sync.Mutex
 	beat   chan struct{}
 }
 
@@ -272,10 +273,27 @@ func (s *Server) channelOn() bool {
 func (s *Server) pushing() bool { return s.tier() == bus.TierPush }
 
 // syncSession makes the client act for the host's current conversation and
-// tells the bus about it.
+// tells the bus about it. If the bridge previously claimed a seat under its
+// temporary proc-<pid> fallback before learning the real conversation id, that
+// seat is carried over instead of stranded on the ended placeholder.
 func (s *Server) syncSession(ctx context.Context, h Host) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	info := h.Session()
-	if old := s.c.Session(); old != info.ID {
+	old := s.c.Session()
+	var carrySeat string
+	if old != "" && info.ID != "" && old != info.ID && strings.HasPrefix(old, "proc-") && !strings.HasPrefix(info.ID, "proc-") {
+		if seats, err := s.c.Seats(ctx); err == nil {
+			for _, st := range seats {
+				if st.Agent == s.name && st.Session == old {
+					carrySeat = st.Name
+					break
+				}
+			}
+		}
+	}
+	if old != info.ID {
 		s.c.SetSession(info.ID)
 		if old != "" {
 			if err := s.c.EndSession(ctx, old); err != nil {
@@ -288,6 +306,11 @@ func (s *Server) syncSession(ctx context.Context, h Host) {
 	})
 	if err != nil && ctx.Err() == nil {
 		s.log.Printf("report session: %v", err)
+	}
+	if carrySeat != "" {
+		if _, err := s.c.ClaimSeat(ctx, carrySeat); err != nil && ctx.Err() == nil {
+			s.log.Printf("carry seat %s: %v", carrySeat, err)
+		}
 	}
 }
 

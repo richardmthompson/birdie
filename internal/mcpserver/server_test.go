@@ -186,10 +186,17 @@ type fakeHost struct {
 	tier   string
 	pushed chan bus.Message
 	fail   atomic.Bool
+	id     atomic.Value // optional string overriding "sess-1"
 }
 
+func (h *fakeHost) setID(id string) { h.id.Store(id) }
+
 func (h *fakeHost) Session() mcpserver.SessionInfo {
-	return mcpserver.SessionInfo{ID: "sess-1", Name: "api", Cwd: "/work/api"}
+	id := "sess-1"
+	if v, ok := h.id.Load().(string); ok && v != "" {
+		id = v
+	}
+	return mcpserver.SessionInfo{ID: id, Name: "api", Cwd: "/work/api"}
 }
 func (h *fakeHost) Tier() string            { return h.tier }
 func (h *fakeHost) Observe(json.RawMessage) {}
@@ -359,5 +366,52 @@ func TestInertBridgeHasNoTools(t *testing.T) {
 	s.send(map[string]any{"jsonrpc": "2.0", "id": s.id, "method": "tools/call", "params": map[string]any{"name": "check_inbox", "arguments": map[string]any{}}})
 	if resp := s.next(); resp["error"] == nil {
 		t.Fatalf("tool call answered: %v", resp)
+	}
+}
+
+// When a hook writes the real conversation id between heartbeats, the next
+// tool call (such as Turn-1 claim_seat) must sync to it before acting rather
+// than claiming under the stale proc-<pid> fallback.
+func TestClaimSeatSyncsSessionDiscoveredBeforeToolCall(t *testing.T) {
+	h := &fakeHost{tier: bus.TierTurn, pushed: make(chan bus.Message, 1)}
+	h.setID("proc-8253")
+	s, cursor, _ := setupHost(t, h)
+	waitFor(t, "the fallback session to register", sessionLive(cursor))
+
+	// Hook discovers the real conversation id out-of-band before claim_seat runs.
+	h.setID("3ffcd35b-53b7-4717-9001-ea171271ad33")
+	got := toolJSON(t, s.call("tools/call", map[string]any{"name": "claim_seat", "arguments": map[string]any{"seat": "visual-explainer"}}))
+	if got["session"] != "3ffcd35b-53b7-4717-9001-ea171271ad33" {
+		t.Fatalf("claimed seat under %v, want real conversation id", got["session"])
+	}
+	if held, _ := got["held"].(bool); !held {
+		t.Fatalf("claimed seat not marked held: %v", got)
+	}
+}
+
+// If a seat was claimed while the bridge was still on proc-<pid>, discovering
+// the real conversation id later must carry the seat over rather than stranding
+// it on the ended fallback session.
+func TestSyncSessionCarriesSeatFromFallbackID(t *testing.T) {
+	h := &fakeHost{tier: bus.TierTurn, pushed: make(chan bus.Message, 1)}
+	h.setID("proc-9001")
+	s, cursor, _ := setupHost(t, h)
+	waitFor(t, "the fallback session to register", sessionLive(cursor))
+
+	got := toolJSON(t, s.call("tools/call", map[string]any{"name": "claim_seat", "arguments": map[string]any{"seat": "visual-explainer"}}))
+	if got["session"] != "proc-9001" {
+		t.Fatalf("initial claim session = %v, want proc-9001", got["session"])
+	}
+
+	// Real conversation id arrives later; the next tool call syncs and carries the seat.
+	h.setID("3ffcd35b-53b7-4717-9001-ea171271ad33")
+	_ = s.call("tools/call", map[string]any{"name": "list_agents", "arguments": map[string]any{}})
+
+	seats, err := cursor.Seats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seats) != 1 || seats[0].Name != "visual-explainer" || seats[0].Session != "3ffcd35b-53b7-4717-9001-ea171271ad33" || !seats[0].Held {
+		t.Fatalf("seats after session upgrade = %+v", seats)
 	}
 }

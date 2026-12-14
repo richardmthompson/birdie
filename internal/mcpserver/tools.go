@@ -104,11 +104,14 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &rpcError{-32602, "invalid params"}
 	}
-	if h := s.currentHost(); h != nil && len(p.Meta) > 0 {
-		tier, id := h.Tier(), h.Session().ID
-		h.Observe(p.Meta)
-		// The call may be the first to name the conversation; act for it now.
-		if h.Tier() != tier || h.Session().ID != id {
+	if h := s.currentHost(); h != nil {
+		tier := h.Tier()
+		if len(p.Meta) > 0 {
+			h.Observe(p.Meta)
+		}
+		// Sync before running the tool if the host learned the real conversation
+		// (via hook file, rollout scan, or this call's meta) since the last beat.
+		if h.Tier() != tier || h.Session().ID != s.c.Session() {
 			s.syncSession(ctx, h)
 		}
 	}
