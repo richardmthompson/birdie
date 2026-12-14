@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,15 +12,15 @@ import (
 // seatNamer is a Host whose session can take the name of the seat it holds,
 // so people find a session in their agent's list by its role.
 type seatNamer interface {
-	// SeatNameNote is shown to the model once session has claimed seat: what
-	// happens to the session's name, or what to do about it. Empty says
-	// nothing.
-	SeatNameNote(seat, session string) string
+	// NameForSeat names session after the seat it has just claimed, or says
+	// how it will come to be named, and returns what to tell the model about
+	// it. Empty says nothing.
+	NameForSeat(ctx context.Context, seat, session string) string
 }
 
 // Claude Code takes a new name only from a hook's sessionTitle, so the
 // birdie hooks that setup adds rename the session at its next prompt.
-func (h *claudeHost) SeatNameNote(seat, _ string) string {
+func (h *claudeHost) NameForSeat(_ context.Context, seat, _ string) string {
 	if !ClaudeHooked() {
 		return ""
 	}
@@ -30,7 +31,7 @@ func (h *claudeHost) SeatNameNote(seat, _ string) string {
 // the agent's own shell commands can reach, so the model does it. The
 // conversation named is the one holding the seat: a subagent's shell has its
 // own conversation id, but its calls act for the root conversation.
-func (h *antigravityHost) SeatNameNote(seat, session string) string {
+func (h *antigravityHost) NameForSeat(_ context.Context, seat, session string) string {
 	id := `"'"$ANTIGRAVITY_CONVERSATION_ID"'"`
 	if plainID.MatchString(session) {
 		id = fmt.Sprintf("%q", session)
