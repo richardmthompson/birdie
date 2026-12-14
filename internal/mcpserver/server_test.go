@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -413,5 +414,132 @@ func TestSyncSessionCarriesSeatFromFallbackID(t *testing.T) {
 	}
 	if len(seats) != 1 || seats[0].Name != "visual-explainer" || seats[0].Session != "3ffcd35b-53b7-4717-9001-ea171271ad33" || !seats[0].Held {
 		t.Fatalf("seats after session upgrade = %+v", seats)
+	}
+}
+
+func setupHostWrapped(t *testing.T, h *fakeHost, wrap func(http.Handler) http.Handler) (*session, *client.Client) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "bus.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, n := range []string{"claude", "cursor"} {
+		st.CreateAgent(context.Background(), bus.Agent{Name: n, TokenHash: bus.HashToken(n + "-tok"), Delivery: bus.DeliveryPull, CreatedAt: time.Now()})
+	}
+	b := bus.New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	base := httpapi.New(b, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	api := httptest.NewServer(wrap(base))
+	t.Cleanup(api.Close)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	srv := mcpserver.New(client.New(api.URL, "claude-tok"), "claude", "test", false, log.New(io.Discard, "", 0))
+	srv.DetectHost = func(string) mcpserver.Host { return h }
+	ctx, cancel := context.WithCancel(context.Background())
+	go srv.Run(ctx, inR, outW)
+	t.Cleanup(func() { inW.Close(); cancel() })
+	s := &session{t: t, in: inW, out: bufio.NewScanner(outR)}
+	s.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "test"}})
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	return s, client.New(api.URL, "cursor-tok")
+}
+
+// A transient failure while carrying a proc-* seat must not drop the migration:
+// the next sync retries and moves the seat to the real conversation id.
+func TestSyncSessionRetriesCarryAfterTransientFailure(t *testing.T) {
+	var failSeats atomic.Bool
+	h := &fakeHost{tier: bus.TierTurn, pushed: make(chan bus.Message, 1)}
+	h.setID("proc-9002")
+	s, cursor := setupHostWrapped(t, h, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failSeats.Load() && r.Method == http.MethodGet && r.URL.Path == "/v1/seats" {
+				http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	waitFor(t, "the fallback session to register", sessionLive(cursor))
+
+	_ = toolJSON(t, s.call("tools/call", map[string]any{"name": "claim_seat", "arguments": map[string]any{"seat": "visual-explainer"}}))
+
+	// First sync after learning the real id hits a transient /v1/seats failure.
+	failSeats.Store(true)
+	h.setID("real-conv-2")
+	_ = s.call("tools/call", map[string]any{"name": "check_inbox", "arguments": map[string]any{}})
+
+	// Once the bus recovers, the next call retries and completes the seat carry.
+	failSeats.Store(false)
+	_ = s.call("tools/call", map[string]any{"name": "check_inbox", "arguments": map[string]any{}})
+
+	seats, err := cursor.Seats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seats) != 1 || seats[0].Name != "visual-explainer" || seats[0].Session != "real-conv-2" || !seats[0].Held {
+		t.Fatalf("seats after recovery = %+v", seats)
+	}
+}
+
+// A concurrent claim_seat arriving mid-migration must wait for migration to
+// finish rather than bypassing syncMu and being overwritten by the carry.
+func TestConcurrentClaimSeatWaitsForMigration(t *testing.T) {
+	inMigration := make(chan struct{})
+	releaseMigration := make(chan struct{})
+	var paused atomic.Bool
+
+	h := &fakeHost{tier: bus.TierTurn, pushed: make(chan bus.Message, 1)}
+	h.setID("proc-9003")
+	s, cursor := setupHostWrapped(t, h, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && r.URL.Path == "/v1/sessions/real-conv-3" && paused.CompareAndSwap(false, true) {
+				close(inMigration)
+				<-releaseMigration
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	waitFor(t, "the fallback session to register", sessionLive(cursor))
+
+	_ = toolJSON(t, s.call("tools/call", map[string]any{"name": "claim_seat", "arguments": map[string]any{"seat": "visual-explainer"}}))
+
+	// Trigger migration via one call, pause it mid-flight, then send a concurrent
+	// claim_seat("ceo") on the same MCP connection.
+	h.setID("real-conv-3")
+	s.id++
+	id1 := s.id
+	s.send(map[string]any{"jsonrpc": "2.0", "id": id1, "method": "tools/call", "params": map[string]any{"name": "check_inbox", "arguments": map[string]any{}}})
+	<-inMigration
+
+	s.id++
+	id2 := s.id
+	s.send(map[string]any{"jsonrpc": "2.0", "id": id2, "method": "tools/call", "params": map[string]any{"name": "claim_seat", "arguments": map[string]any{"seat": "ceo"}}})
+	// Give the server a moment to receive id2 while id1 is blocked inside syncMu.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseMigration)
+
+	// Read both JSON-RPC responses (order depends on goroutine scheduling).
+	for range 2 {
+		resp := s.next()
+		if resp["error"] != nil {
+			t.Fatalf("unexpected RPC error: %v", resp)
+		}
+	}
+
+	seats, err := cursor.Seats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ceoHeld, veHeld bool
+	for _, st := range seats {
+		if st.Name == "ceo" && st.Session == "real-conv-3" && st.Held {
+			ceoHeld = true
+		}
+		if st.Name == "visual-explainer" && st.Held {
+			veHeld = true
+		}
+	}
+	if !ceoHeld || veHeld {
+		t.Fatalf("expected explicit ceo claim to win after migration, got seats = %+v", seats)
 	}
 }

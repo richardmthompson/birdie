@@ -58,10 +58,12 @@ type Server struct {
 	// Inert offers no tools: the bridge was started inside a headless turn
 	// birdie runs for another agent, and must not act as this one.
 	Inert  bool
-	hostMu sync.RWMutex
-	host   Host
-	syncMu sync.Mutex
-	beat   chan struct{}
+	hostMu      sync.RWMutex
+	host        Host
+	syncMu      sync.Mutex
+	syncedID    string // last session id fully synced (reported + any proc-* seat carried)
+	pendingFrom string // proc-* fallback session whose seat carry hasn't completed yet
+	beat        chan struct{}
 }
 
 func New(c *client.Client, name, version string, channel bool, logger *log.Logger) *Server {
@@ -272,46 +274,98 @@ func (s *Server) channelOn() bool {
 
 func (s *Server) pushing() bool { return s.tier() == bus.TierPush }
 
+// ensureSessionSynced blocks until any in-flight session migration finishes
+// and syncs immediately if the host's id, tier, or pending proc-* seat carry
+// hasn't settled yet.
+func (s *Server) ensureSessionSynced(ctx context.Context, h Host, tierChanged bool) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if tierChanged || h.Session().ID != s.syncedID || s.pendingFrom != "" {
+		s.syncSessionLocked(ctx, h)
+	}
+}
+
 // syncSession makes the client act for the host's current conversation and
-// tells the bus about it. If the bridge previously claimed a seat under its
-// temporary proc-<pid> fallback before learning the real conversation id, that
-// seat is carried over instead of stranded on the ended placeholder.
+// tells the bus about it.
 func (s *Server) syncSession(ctx context.Context, h Host) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
+	s.syncSessionLocked(ctx, h)
+}
 
+// syncSessionLocked requires s.syncMu. If the bridge previously claimed a seat
+// under its temporary proc-<pid> fallback before learning the real conversation
+// id, that seat is carried over and retried on subsequent calls/heartbeats if
+// any step fails transiently.
+func (s *Server) syncSessionLocked(ctx context.Context, h Host) {
 	info := h.Session()
 	old := s.c.Session()
-	var carrySeat string
-	if old != "" && info.ID != "" && old != info.ID && strings.HasPrefix(old, "proc-") && !strings.HasPrefix(info.ID, "proc-") {
-		if seats, err := s.c.Seats(ctx); err == nil {
-			for _, st := range seats {
-				if st.Agent == s.name && st.Session == old {
-					carrySeat = st.Name
-					break
-				}
+
+	if s.pendingFrom == "" && old != "" && info.ID != "" && old != info.ID && strings.HasPrefix(old, "proc-") && !strings.HasPrefix(info.ID, "proc-") {
+		s.pendingFrom = old
+	}
+
+	if s.pendingFrom != "" && info.ID != "" && !strings.HasPrefix(info.ID, "proc-") {
+		seats, err := s.c.Seats(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.log.Printf("seats before carry: %v", err)
+			}
+			return
+		}
+		var carrySeat string
+		for _, st := range seats {
+			if st.Agent == s.name && st.Session == s.pendingFrom {
+				carrySeat = st.Name
+				break
 			}
 		}
-	}
-	if old != info.ID {
-		s.c.SetSession(info.ID)
-		if old != "" {
-			if err := s.c.EndSession(ctx, old); err != nil {
+		if err := s.c.EndSession(ctx, s.pendingFrom); err != nil {
+			if ctx.Err() == nil {
 				s.log.Printf("end session: %v", err)
 			}
+			return
+		}
+		if err := s.c.ReportSession(ctx, info.ID, bus.SessionInput{
+			Name: info.Name, Cwd: info.Cwd, Branch: gitBranch(info.Cwd), Tier: s.tier(), State: info.State, ActiveAt: info.ActiveAt,
+		}); err != nil {
+			if ctx.Err() == nil {
+				s.log.Printf("report session: %v", err)
+			}
+			return
+		}
+		s.c.SetSession(info.ID)
+		if carrySeat != "" {
+			if _, err := s.c.ClaimSeat(ctx, carrySeat); err != nil {
+				if ctx.Err() == nil {
+					s.log.Printf("carry seat %s: %v", carrySeat, err)
+				}
+				return
+			}
+		}
+		s.pendingFrom = ""
+		s.syncedID = info.ID
+		return
+	}
+
+	if old != "" && old != info.ID {
+		if err := s.c.EndSession(ctx, old); err != nil {
+			s.log.Printf("end session: %v", err)
 		}
 	}
 	err := s.c.ReportSession(ctx, info.ID, bus.SessionInput{
 		Name: info.Name, Cwd: info.Cwd, Branch: gitBranch(info.Cwd), Tier: s.tier(), State: info.State, ActiveAt: info.ActiveAt,
 	})
-	if err != nil && ctx.Err() == nil {
-		s.log.Printf("report session: %v", err)
-	}
-	if carrySeat != "" {
-		if _, err := s.c.ClaimSeat(ctx, carrySeat); err != nil && ctx.Err() == nil {
-			s.log.Printf("carry seat %s: %v", carrySeat, err)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Printf("report session: %v", err)
 		}
+		return
 	}
+	if old != info.ID {
+		s.c.SetSession(info.ID)
+	}
+	s.syncedID = info.ID
 }
 
 func (s *Server) reportLoop(ctx context.Context, h Host) {

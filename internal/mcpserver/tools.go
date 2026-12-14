@@ -109,11 +109,9 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		if len(p.Meta) > 0 {
 			h.Observe(p.Meta)
 		}
-		// Sync before running the tool if the host learned the real conversation
-		// (via hook file, rollout scan, or this call's meta) since the last beat.
-		if h.Tier() != tier || h.Session().ID != s.c.Session() {
-			s.syncSession(ctx, h)
-		}
+		// Block behind any in-flight migration and sync if the host learned
+		// the real conversation (or has a pending proc-* carry) since the last beat.
+		s.ensureSessionSynced(ctx, h, h.Tier() != tier)
 	}
 	var a toolArgs
 	if len(p.Arguments) > 0 {
@@ -193,19 +191,38 @@ func (s *Server) callTool(ctx context.Context, raw json.RawMessage) (any, *rpcEr
 		}
 		out = map[string]any{"you": you, "agents": agents, "seats": seats}
 	case "claim_seat":
+		s.syncMu.Lock()
+		if h := s.currentHost(); h != nil && (h.Session().ID != s.syncedID || s.pendingFrom != "") {
+			s.syncSessionLocked(ctx, h)
+		}
 		if s.c.Session() == "" {
+			s.syncMu.Unlock()
 			return toolText("This connection isn't tied to a running session, so it can't hold a seat.", true), nil
 		}
 		var st bus.Seat
-		if st, err = s.c.ClaimSeat(ctx, a.Seat); err == nil {
+		st, err = s.c.ClaimSeat(ctx, a.Seat)
+		if err == nil {
+			// Explicit claim supersedes any pending fallback seat carry.
+			s.pendingFrom = ""
+		}
+		s.syncMu.Unlock()
+		if err == nil {
 			out = st
 			if n, ok := s.currentHost().(seatNamer); ok {
 				note = n.NameForSeat(ctx, st.Name, st.Session)
 			}
 		}
 	case "release_seat":
+		s.syncMu.Lock()
+		if h := s.currentHost(); h != nil && (h.Session().ID != s.syncedID || s.pendingFrom != "") {
+			s.syncSessionLocked(ctx, h)
+		}
 		var name string
 		name, err = s.c.ReleaseSeat(ctx)
+		if err == nil {
+			s.pendingFrom = ""
+		}
+		s.syncMu.Unlock()
 		if err == nil && name == "" {
 			return toolText("This session holds no seat.", false), nil
 		}
