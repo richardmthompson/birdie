@@ -210,6 +210,8 @@ func TestAntigravitySession(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
 	h := &antigravityHost{fallback: SessionInfo{ID: "proc-1"}}
 	h.once.Do(func() {}) // not under agy
 	if h.Tier() != bus.TierPull || h.Session().ID != "proc-1" {
@@ -275,7 +277,10 @@ func TestAntigravityHookConversation(t *testing.T) {
 
 func TestNoteAntigravityConversation(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
 	var reports []string
 	var fail atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
