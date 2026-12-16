@@ -2,20 +2,24 @@ name: codeflow-gate
 on:
   pull_request:
     branches: [main]
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
 
 jobs:
   codeflow-gate:
     name: codeflow-gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      high_risk: ${{ steps.risk.outputs.high_risk }}
+      non_test_loc: ${{ steps.risk.outputs.non_test_loc }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -35,6 +39,7 @@ jobs:
           echo "Running: $CMD"
           bash -euo pipefail -c "$CMD"
       - name: Risk-flag PR diff
+        id: risk
         if: always() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,22 +47,90 @@ jobs:
           PR_NUM: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          RISK_RE='(^|/)(auth|migrations?|infra|deploy|\.github)/|\.(sql|pem|key)$|(^|/)\.env|secret|credential|(package(-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|uv\.lock|pyproject\.toml|Cargo\.(toml|lock)|go\.(mod|sum))$'
+          RISK_RE='(^|/)(auth|migrations?|infra|deploy|\.github)/|\.(sql|pem|key)$|(^|/)\.env|secret|credential|\.codeflow\.json$|(^|/)(AGENTS|CLAUDE|STRATEGY)\.md$|(^|/)\.(agents|claude)/rules(/|$)|(package(-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|uv\.lock|pyproject\.toml|requirements[^/]*\.txt|Cargo\.(toml|lock)|go\.(mod|sum))$'
           TEST_RE='(^|/)(test|tests|__tests__|spec|specs|__fixtures__|golden)/|\.(test|spec)\.[^/]+$|_test\.[^/]+$|(^|/)test_[^/]+$'
+          DIFF_OUT="$(git -c core.quotePath=false diff --no-renames --numstat "origin/${BASE_REF}...HEAD")"
           REASONS=()
           NON_TEST_LOC=0
           while IFS=$'\t' read -r add del path; do
             [ -z "${path:-}" ] && continue
             [[ "$path" =~ $RISK_RE ]] && REASONS+=("risk-path:$path")
             if ! [[ "$path" =~ $TEST_RE ]]; then
-              NON_TEST_LOC=$(( NON_TEST_LOC + ${add//[^0-9]/0} + ${del//[^0-9]/0} ))
+              add="${add//[^0-9]/0}"; del="${del//[^0-9]/0}"
+              NON_TEST_LOC=$(( NON_TEST_LOC + ${add:-0} + ${del:-0} ))
             fi
-          done < <(git diff --no-renames --numstat "origin/${BASE_REF}...HEAD")
+          done <<< "$DIFF_OUT"
           [ "$NON_TEST_LOC" -gt 300 ] && REASONS+=("size:${NON_TEST_LOC}>300")
+          echo "non_test_loc=${NON_TEST_LOC}" >> "$GITHUB_OUTPUT"
           if [ "${#REASONS[@]}" -gt 0 ]; then
+            echo "high_risk=true" >> "$GITHUB_OUTPUT"
             gh api -X POST "repos/${GITHUB_REPOSITORY}/labels" -f name=high-risk -f color=B60205 -f description="Touches risky path or >300 non-test LOC" >/dev/null 2>&1 || true
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/labels" -f "labels[]=high-risk" >/dev/null
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/labels" -f "labels[]=high-risk" >/dev/null 2>&1; then
+              echo "::warning::Could not apply high-risk label (token may be read-only)"
+            fi
             printf '### Risk Flags (`high-risk` applied)\n- %s\n' "${REASONS[@]}" >> "$GITHUB_STEP_SUMMARY"
           else
+            echo "high_risk=false" >> "$GITHUB_OUTPUT"
             printf '### Risk Check\nNo high-risk paths detected (%d non-test LOC).\n' "$NON_TEST_LOC" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  auto-merge:
+    name: auto-merge
+    needs: codeflow-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    if: >-
+      needs.codeflow-gate.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.codeflow-gate.outputs.high_risk == 'false' &&
+      contains(fromJSON('["richardmthompson/codeflow","richardmthompson/vox-agent-system","richardmthompson/vox-canvas","richardmthompson/birdie"]'), github.repository)
+    steps:
+      - name: Auto-merge Tier 1 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          PR_JSON="$(gh pr view "$PR_NUM" -R "$GITHUB_REPOSITORY" --json labels,body,isDraft,changedFiles)"
+          if jq -e '.isDraft == true or .changedFiles > 300' <<< "$PR_JSON" >/dev/null; then
+            printf '### Auto-merge Skipped\nPR is draft or exceeds 300 changed files.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          BLOCK_LABEL="$(jq -r '[.labels[].name | ascii_downcase | select(. == "hold" or . == "do-not-merge" or . == "high-risk")] | first // empty' <<< "$PR_JSON")"
+          if [ -n "$BLOCK_LABEL" ]; then
+            printf '### Auto-merge Skipped\nBlocked by label `%s`.\n' "$BLOCK_LABEL" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          RISK_RE='(^|/)(auth|migrations?|infra|deploy|\.github)/|\.(sql|pem|key)$|(^|/)\.env|secret|credential|\.codeflow\.json$|(^|/)(AGENTS|CLAUDE|STRATEGY)\.md$|(^|/)\.(agents|claude)/rules(/|$)|(package(-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|uv\.lock|pyproject\.toml|requirements[^/]*\.txt|Cargo\.(toml|lock)|go\.(mod|sum))$'
+          TEST_RE='(^|/)(test|tests|__tests__|spec|specs|__fixtures__|golden)/|\.(test|spec)\.[^/]+$|_test\.[^/]+$|(^|/)test_[^/]+$'
+          FILES_OUT="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM}/files" --jq '.[] | "\(.additions)\t\(.deletions)\t\(.filename)", (if .previous_filename then "0\t0\t\(.previous_filename)" else empty end)')"
+          NON_TEST_LOC=0
+          while IFS=$'\t' read -r add del path; do
+            [ -z "${path:-}" ] && continue
+            if [[ "$path" =~ $RISK_RE ]]; then
+              printf '### Auto-merge Skipped\nHigh-risk path detected via API: `%s`.\n' "$path" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if ! [[ "$path" =~ $TEST_RE ]]; then
+              NON_TEST_LOC=$(( NON_TEST_LOC + ${add:-0} + ${del:-0} ))
+            fi
+          done <<< "$FILES_OUT"
+          if [ "$NON_TEST_LOC" -gt 300 ]; then
+            printf '### Auto-merge Skipped\nDiff size %d exceeds 300 non-test LOC.\n' "$NON_TEST_LOC" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$NON_TEST_LOC" -ge 60 ]; then
+            PR_BODY="$(jq -r '.body // ""' <<< "$PR_JSON")"
+            if ! grep -Eiq '(^|[^[:alnum:]_-])review-diff:[[:space:]]*PASS([^[:alnum:]_-]|$)' <<< "$PR_BODY"; then
+              printf '### Auto-merge Skipped\nSkipped auto-merge: >=60 non-test LOC requires `review-diff: PASS` in PR body.\n' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          (cd /tmp && gh pr merge "$PR_NUM" -R "$GITHUB_REPOSITORY" --merge --delete-branch --match-head-commit "$HEAD_SHA")
+          printf '### Auto-merged (Tier 1)\nPR #%s merged (--merge, %d non-test LOC, low-risk, checks green).\n' "$PR_NUM" "$NON_TEST_LOC" >> "$GITHUB_STEP_SUMMARY"
