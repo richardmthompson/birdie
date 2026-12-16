@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -458,6 +459,9 @@ func pause(ctx context.Context, d time.Duration) {
 func (s *Server) show(ctx context.Context, m bus.Message) error {
 	if h := s.currentHost(); h != nil && h.Tier() == bus.TierPush {
 		return h.Push(ctx, m)
+	}
+	if !s.channelOn() {
+		return errors.New("push unavailable for this session")
 	}
 	s.write(map[string]any{
 		"jsonrpc": "2.0",
