@@ -449,7 +449,7 @@ func NoteAntigravityConversation(ctx context.Context, c *client.Client, id, cwd 
 		return err
 	}
 	tier := bus.TierTurn
-	if tmuxPane() != "" {
+	if pane := tmuxPane(); pane != "" && verifyAgyForegroundOnPane(ctx, pane, pid) == nil {
 		tier = bus.TierPush
 	}
 	err = c.ReportSession(ctx, id, bus.SessionInput{Name: slug(filepath.Base(cwd)), Cwd: cwd, Branch: gitBranch(cwd), Tier: tier})
@@ -531,25 +531,44 @@ func defaultTmuxPane() string {
 	return pane
 }
 
-// sendTmuxWake delivers a single-line wake prompt to a tmux pane and presses
-// Enter. Overridden in tests.
-var sendTmuxWake = defaultSendTmuxWake
+// runTmux executes a tmux subcommand. Overridden in tests.
+var runTmux = defaultRunTmux
 
-const tmuxEnterDelay = 150 * time.Millisecond
+func defaultRunTmux(ctx context.Context, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, "tmux", args...).CombinedOutput()
+}
 
-func defaultSendTmuxWake(ctx context.Context, pane, text string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+// procTTYStat returns a process's controlling tty (without /dev/) and ps stat
+// flags. Overridden in tests.
+var procTTYStat = defaultProcTTYStat
+
+func defaultProcTTYStat(ctx context.Context, pid int) (string, string, error) {
+	out, err := exec.CommandContext(ctx, "ps", "-o", "tty=,stat=", "-p", strconv.Itoa(pid)).CombinedOutput()
+	if err != nil {
+		return "", "", fmt.Errorf("ps %d: %w: %s", pid, err, strings.TrimSpace(string(out)))
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 {
+		return "", "", fmt.Errorf("ps %d: unexpected output %q", pid, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimPrefix(fields[0], "/dev/"), fields[1], nil
+}
+
+// verifyAgyForegroundOnPane checks that pane exists, is active (not dead or in
+// copy mode), and that agyPID is an active foreground process on the pane's tty.
+func verifyAgyForegroundOnPane(ctx context.Context, pane string, agyPID int) error {
+	if agyPID <= 0 {
+		return errors.New("no ancestor agy process")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	// Refuse to type into a missing, dead, or copy-mode pane; pump() will nack
-	// the message back to the queue and retry once the pane is ready.
-	check := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", pane, "#{pane_id}:#{pane_in_mode}:#{pane_dead}")
-	out, err := check.CombinedOutput()
+	out, err := runTmux(ctx, "display-message", "-p", "-t", pane, "#{pane_id}\t#{pane_in_mode}\t#{pane_dead}\t#{pane_tty}")
 	if err != nil {
 		return fmt.Errorf("tmux inspect %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
 	}
-	parts := strings.Split(strings.TrimSpace(string(out)), ":")
-	if len(parts) != 3 || parts[0] != pane {
+	parts := strings.Split(strings.TrimSpace(string(out)), "\t")
+	if len(parts) != 4 || parts[0] != pane {
 		return fmt.Errorf("tmux pane %s not found (got %q)", pane, strings.TrimSpace(string(out)))
 	}
 	if parts[2] == "1" {
@@ -558,37 +577,151 @@ func defaultSendTmuxWake(ctx context.Context, pane, text string) error {
 	if parts[1] == "1" {
 		return fmt.Errorf("tmux pane %s is in copy mode", pane)
 	}
-
-	lit := exec.CommandContext(ctx, "tmux", "send-keys", "-t", pane, "-l", "--", text)
-	if out, err := lit.CombinedOutput(); err != nil {
-		return fmt.Errorf("tmux send-keys text %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
+	paneTTY := strings.TrimPrefix(strings.TrimSpace(parts[3]), "/dev/")
+	if paneTTY == "" {
+		return fmt.Errorf("tmux pane %s has no tty", pane)
 	}
 
-	timer := time.NewTimer(tmuxEnterDelay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
+	tty, stat, err := procTTYStat(ctx, agyPID)
+	if err != nil {
+		return err
 	}
+	if tty == "" || tty == "?" || tty == "??" || tty != paneTTY {
+		return fmt.Errorf("agy pid %d tty %q does not own pane %s (%s)", agyPID, tty, pane, paneTTY)
+	}
+	if strings.ContainsAny(stat, "TtZ") {
+		return fmt.Errorf("agy pid %d is stopped or defunct (%s)", agyPID, stat)
+	}
+	if !strings.Contains(stat, "+") {
+		return fmt.Errorf("agy pid %d is not foreground on pane %s (%s)", agyPID, pane, stat)
+	}
+	return nil
+}
 
-	enter := exec.CommandContext(ctx, "tmux", "send-keys", "-t", pane, "Enter")
-	if out, err := enter.CombinedOutput(); err != nil {
+type agyPromptState int
+
+const (
+	promptMissing agyPromptState = iota
+	promptBusy
+	promptHasDraft
+	promptEmpty
+	promptMatchesWake
+)
+
+func isHorizontalRule(line string) bool {
+	t := strings.TrimSpace(line)
+	return len(t) >= 20*len("─") && strings.Trim(t, "─") == ""
+}
+
+func stripWhitespace(s string) string { return strings.Join(strings.Fields(s), "") }
+
+// inspectAgyPrompt examines captured pane text to verify an idle agy input box
+// at the bottom of the screen. It distinguishes an empty prompt, an exact
+// leftover wake prompt from a partial retry, a busy turn ("esc to cancel"), and
+// an unsent user draft.
+func inspectAgyPrompt(captured, wakeText string) agyPromptState {
+	var lines []string
+	for _, line := range strings.Split(captured, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	const tailWindow = 25
+	if len(lines) > tailWindow {
+		lines = lines[len(lines)-tailWindow:]
+	}
+	var rules []int
+	for i, line := range lines {
+		if isHorizontalRule(line) {
+			rules = append(rules, i)
+		}
+	}
+	for i := len(rules) - 1; i >= 1; i-- {
+		top, bot := rules[i-1], rules[i]
+		if bot <= top+1 {
+			continue
+		}
+		first := strings.TrimSpace(lines[top+1])
+		if !strings.HasPrefix(first, ">") {
+			continue
+		}
+		for _, below := range lines[bot+1:] {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(below)), "esc to cancel") {
+				return promptBusy
+			}
+		}
+		var content strings.Builder
+		content.WriteString(strings.TrimSpace(strings.TrimPrefix(first, ">")))
+		for _, extra := range lines[top+2 : bot] {
+			content.WriteString(strings.TrimSpace(extra))
+		}
+		got := stripWhitespace(content.String())
+		if got == "" {
+			return promptEmpty
+		}
+		if wakeText != "" && got == stripWhitespace(wakeText) {
+			return promptMatchesWake
+		}
+		return promptHasDraft
+	}
+	return promptMissing
+}
+
+var tmuxEnterDelay = 150 * time.Millisecond
+
+func sendTmuxWake(ctx context.Context, pane string, agyPID int, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if err := verifyAgyForegroundOnPane(ctx, pane, agyPID); err != nil {
+		return err
+	}
+	captured, err := runTmux(ctx, "capture-pane", "-p", "-J", "-t", pane)
+	if err != nil {
+		return fmt.Errorf("tmux capture-pane %s: %w: %s", pane, err, strings.TrimSpace(string(captured)))
+	}
+	enterCtx := ctx
+	switch inspectAgyPrompt(string(captured), text) {
+	case promptEmpty:
+		if out, err := runTmux(ctx, "send-keys", "-t", pane, "-l", "--", text); err != nil {
+			return fmt.Errorf("tmux send-keys text %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
+		}
+		// Decouple delay + Enter from parent cancellation once text is typed so
+		// partial input is not stranded; on Enter failure, retry hits promptMatchesWake.
+		var enterCancel context.CancelFunc
+		enterCtx, enterCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer enterCancel()
+		timer := time.NewTimer(tmuxEnterDelay)
+		defer timer.Stop()
+		select {
+		case <-enterCtx.Done():
+			return enterCtx.Err()
+		case <-timer.C:
+		}
+	case promptMatchesWake:
+	case promptBusy:
+		return fmt.Errorf("tmux pane %s: agy is mid-turn", pane)
+	case promptHasDraft:
+		return fmt.Errorf("tmux pane %s: agy prompt has unsent user input", pane)
+	default:
+		return fmt.Errorf("tmux pane %s: idle agy prompt box not visible", pane)
+	}
+	if out, err := runTmux(enterCtx, "send-keys", "-t", pane, "Enter"); err != nil {
 		return fmt.Errorf("tmux send-keys Enter %s: %w: %s", pane, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func sanitizeSingleLine(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
-			continue
+			return -1
 		}
-		b.WriteRune(r)
-	}
-	return strings.TrimSpace(b.String())
+		return r
+	}, s))
 }
 
 // antigravityWakeText builds a single-line wake prompt carrying only verified
@@ -603,6 +736,15 @@ func antigravityWakeText(m bus.Message) string {
 	)
 }
 
+func (h *antigravityHost) agyPID() int {
+	h.once.Do(func() {
+		if h.pid = findAgy(); h.pid != 0 {
+			h.start = procStart(h.pid)
+		}
+	})
+	return h.pid
+}
+
 func (h *antigravityHost) current() string {
 	h.mu.Lock()
 	conv := h.conv
@@ -610,13 +752,8 @@ func (h *antigravityHost) current() string {
 	if conv != "" {
 		return conv
 	}
-	h.once.Do(func() {
-		if h.pid = findAgy(); h.pid != 0 {
-			h.start = procStart(h.pid)
-		}
-	})
-	if h.pid != 0 {
-		if e, ok := readAgyEntry(h.pid); ok && e.start == h.start {
+	if pid := h.agyPID(); pid != 0 {
+		if e, ok := readAgyEntry(pid); ok && e.start == h.start {
 			return e.conv
 		}
 	}
@@ -632,8 +769,12 @@ func (h *antigravityHost) Session() SessionInfo {
 }
 
 func (h *antigravityHost) Tier() string {
-	if !h.noPush && tmuxPane() != "" {
-		return bus.TierPush
+	if !h.noPush {
+		if pane := tmuxPane(); pane != "" {
+			if pid := h.agyPID(); pid != 0 && verifyAgyForegroundOnPane(context.Background(), pane, pid) == nil {
+				return bus.TierPush
+			}
+		}
 	}
 	if AntigravityHooked(homeDir()) {
 		return bus.TierTurn
@@ -667,5 +808,5 @@ func (h *antigravityHost) Push(ctx context.Context, m bus.Message) error {
 	}
 	h.pushMu.Lock()
 	defer h.pushMu.Unlock()
-	return sendTmuxWake(ctx, pane, antigravityWakeText(m))
+	return sendTmuxWake(ctx, pane, h.agyPID(), antigravityWakeText(m))
 }
