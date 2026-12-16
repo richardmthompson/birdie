@@ -1,0 +1,9 @@
+{
+  "test_cmd": "make test && make web",
+  "review_threshold_loc": 60,
+  "risk_paths": [
+    "internal/webui/auth.go",
+    "Makefile",
+    "install.sh"
+  ]
+}
