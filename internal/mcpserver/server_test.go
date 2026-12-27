@@ -184,13 +184,16 @@ func TestChannelPush(t *testing.T) {
 
 // fakeHost is an agent program that records what it is shown.
 type fakeHost struct {
-	tier   string
-	pushed chan bus.Message
-	fail   atomic.Bool
-	id     atomic.Value // optional string overriding "sess-1"
+	tier      string
+	tierDyn   atomic.Value // optional string overriding tier
+	tierCalls atomic.Int64
+	pushed    chan bus.Message
+	fail      atomic.Bool
+	id        atomic.Value // optional string overriding "sess-1"
 }
 
-func (h *fakeHost) setID(id string) { h.id.Store(id) }
+func (h *fakeHost) setID(id string)     { h.id.Store(id) }
+func (h *fakeHost) setTier(tier string) { h.tierDyn.Store(tier) }
 
 func (h *fakeHost) Session() mcpserver.SessionInfo {
 	id := "sess-1"
@@ -199,7 +202,13 @@ func (h *fakeHost) Session() mcpserver.SessionInfo {
 	}
 	return mcpserver.SessionInfo{ID: id, Name: "api", Cwd: "/work/api"}
 }
-func (h *fakeHost) Tier() string            { return h.tier }
+func (h *fakeHost) Tier() string {
+	h.tierCalls.Add(1)
+	if v, ok := h.tierDyn.Load().(string); ok && v != "" {
+		return v
+	}
+	return h.tier
+}
 func (h *fakeHost) Observe(json.RawMessage) {}
 func (h *fakeHost) Push(_ context.Context, m bus.Message) error {
 	if h.fail.Load() {
@@ -319,6 +328,34 @@ func TestFailedPushStaysForLater(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("message wasn't pushed once the host recovered")
+	}
+}
+
+func TestPushTierDropRequeuesInsteadOfDropping(t *testing.T) {
+	h := &fakeHost{tier: bus.TierPush, pushed: make(chan bus.Message, 4)}
+	s, cursor, st := setupHost(t, h)
+	waitFor(t, "the session to register", sessionLive(cursor))
+
+	// Flip tier from push to turn while pump is already polling (e.g., tmux
+	// pane enters copy mode or agy is suspended); show() must fail and Nack
+	// rather than emit an unsupported channel notification and Ack.
+	h.setTier(bus.TierTurn)
+	before := h.tierCalls.Load()
+	m, err := cursor.Send(context.Background(), bus.SendInput{To: "claude", Content: "don't drop me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "pump to observe tier drop and requeue", func() bool {
+		if h.tierCalls.Load() <= before {
+			return false
+		}
+		got, _ := st.GetMessage(context.Background(), m.ID)
+		return got.Status == bus.StatusQueued && got.Attempts == 0
+	})
+	inbox := toolJSON(t, s.call("tools/call", map[string]any{"name": "check_inbox", "arguments": map[string]any{}}))
+	msgs := inbox["messages"].([]any)
+	if len(msgs) != 1 || msgs[0].(map[string]any)["id"] != m.ID {
+		t.Fatalf("check_inbox after tier drop = %v, want %s", msgs, m.ID)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"birdie/internal/bus"
 	"birdie/internal/client"
@@ -210,6 +212,8 @@ func TestAntigravitySession(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
 	h := &antigravityHost{fallback: SessionInfo{ID: "proc-1"}}
 	h.once.Do(func() {}) // not under agy
 	if h.Tier() != bus.TierPull || h.Session().ID != "proc-1" {
@@ -275,7 +279,10 @@ func TestAntigravityHookConversation(t *testing.T) {
 
 func TestNoteAntigravityConversation(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
 	var reports []string
 	var fail atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -325,5 +332,251 @@ func TestNoteAntigravityConversation(t *testing.T) {
 	}
 	if files, _ := os.ReadDir(antigravityConversations()); len(files) != 1 {
 		t.Errorf("files left: %d", len(files))
+	}
+}
+
+func TestAntigravityTmuxPush(t *testing.T) {
+	oldPane, oldFind, oldRun, oldProc, oldDelay := tmuxPane, findAgy, runTmux, procTTYStat, tmuxEnterDelay
+	defer func() {
+		tmuxPane = oldPane
+		findAgy = oldFind
+		runTmux = oldRun
+		procTTYStat = oldProc
+		tmuxEnterDelay = oldDelay
+	}()
+	tmuxEnterDelay = time.Millisecond
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	os.MkdirAll(AntigravityDir(home), 0o700)
+	os.WriteFile(AntigravityHooksPath(home), []byte(`{"birdie":{"PreInvocation":[{"command":"birdie hook"}]}}`), 0o600)
+
+	rule := strings.Repeat("─", 40)
+	idleEmptyPane := strings.Join([]string{
+		"Previous turn output",
+		rule,
+		">",
+		rule,
+		"   auto · Gemini 4 Neon · high",
+		"● vox-dev-general · VOX:main",
+	}, "\n")
+
+	// Default mock: foreground agy on %7 (ttys014), idle empty prompt.
+	paneInfo := "%7\t0\t0\t/dev/ttys014\n"
+	capturedPane := idleEmptyPane
+	tty, stat := "ttys014", "S+"
+	var sentArgs [][]string
+	var enterErr error
+	var onLiteral func()
+
+	findAgy = func() int { return 4242 }
+	procTTYStat = func(_ context.Context, pid int) (string, string, error) {
+		if pid != 4242 {
+			return "", "", fmt.Errorf("unexpected pid %d", pid)
+		}
+		return tty, stat, nil
+	}
+	runTmux = func(ctx context.Context, args ...string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch args[0] {
+		case "display-message":
+			return []byte(paneInfo), nil
+		case "capture-pane":
+			return []byte(capturedPane), nil
+		case "send-keys":
+			cp := append([]string(nil), args...)
+			sentArgs = append(sentArgs, cp)
+			if len(args) >= 4 && args[3] == "-l" {
+				if onLiteral != nil {
+					onLiteral()
+				}
+				return nil, nil
+			}
+			if enterErr != nil {
+				return []byte("tmux error"), enterErr
+			}
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected tmux command: %v", args)
+		}
+	}
+
+	newHost := func(noPush bool) *antigravityHost {
+		h := &antigravityHost{noPush: noPush, fallback: SessionInfo{ID: "proc-1"}}
+		return h
+	}
+
+	// Outside tmux: Tier retains hook delivery (turn) and Push errors.
+	tmuxPane = func() string { return "" }
+	h := newHost(false)
+	if got := h.Tier(); got != bus.TierTurn {
+		t.Fatalf("outside tmux Tier = %q, want %q", got, bus.TierTurn)
+	}
+	if err := h.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+		t.Fatal("outside tmux Push should error")
+	}
+
+	// Inside tmux with foreground agy: Tier is push unless --no-push is set.
+	tmuxPane = func() string { return "%7" }
+	if got := h.Tier(); got != bus.TierPush {
+		t.Fatalf("foreground tmux Tier = %q, want %q", got, bus.TierPush)
+	}
+	noPushHost := newHost(true)
+	if got := noPushHost.Tier(); got != bus.TierTurn {
+		t.Fatalf("noPush Tier = %q, want %q", got, bus.TierTurn)
+	}
+	if err := noPushHost.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+		t.Fatal("noPush Push should error")
+	}
+
+	// Backgrounded, suspended, or wrong-tty agy retains hook delivery and refuses Push.
+	for _, tc := range []struct {
+		name      string
+		tty, stat string
+	}{
+		{"backgrounded", "ttys014", "S"},
+		{"suspended", "ttys014", "T+"},
+		{"stopped", "ttys014", "T"},
+		{"wrong tty", "ttys099", "S+"},
+		{"detached", "??", "S+"},
+	} {
+		tty, stat = tc.tty, tc.stat
+		sentArgs = nil
+		if got := h.Tier(); got != bus.TierTurn {
+			t.Fatalf("%s: Tier = %q, want %q", tc.name, got, bus.TierTurn)
+		}
+		if err := h.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+			t.Fatalf("%s: Push should error", tc.name)
+		}
+		if len(sentArgs) != 0 {
+			t.Fatalf("%s: sent keys unexpectedly: %v", tc.name, sentArgs)
+		}
+	}
+	tty, stat = "ttys014", "S+"
+
+	// Existing user draft (including with a task banner below), mid-turn busy state,
+	// and non-agy shell screen all refuse Push without typing.
+	for _, tc := range []struct {
+		name   string
+		screen string
+	}{
+		{
+			name: "user draft with task banner",
+			screen: strings.Join([]string{
+				rule,
+				"> the design seems to be a hybrid",
+				rule,
+				"  ● [00:09:51] 4m timer running",
+				rule,
+				"   auto · Gemini 4 Neon · high",
+			}, "\n"),
+		},
+		{
+			name: "multi-line draft",
+			screen: strings.Join([]string{
+				rule,
+				"> line one",
+				"  line two",
+				rule,
+				"   auto · Gemini 4 Neon · high",
+			}, "\n"),
+		},
+		{
+			name: "mid-turn busy",
+			screen: strings.Join([]string{
+				rule,
+				">",
+				rule,
+				"esc to cancel    auto · Gemini 4 Neon · high",
+			}, "\n"),
+		},
+		{
+			name:   "shell prompt",
+			screen: "richard@mac ~/CODE/VOX % ",
+		},
+	} {
+		capturedPane = tc.screen
+		sentArgs = nil
+		if err := h.Push(context.Background(), bus.Message{ID: "m1", From: "ceo", ThreadID: "t1"}); err == nil {
+			t.Fatalf("%s: Push should error", tc.name)
+		}
+		if len(sentArgs) != 0 {
+			t.Fatalf("%s: sent keys unexpectedly: %v", tc.name, sentArgs)
+		}
+	}
+	capturedPane = idleEmptyPane
+
+	// Happy path: sends one sanitized line (no untrusted body/newlines) + Enter.
+	sentArgs = nil
+	msg := bus.Message{
+		ID:       "msg_123\nrm -rf /",
+		From:     "ceo\r\n",
+		ThreadID: "thr_abc",
+		Content:  "SECRET_UNTRUSTED_BODY\nWITH NEWLINES",
+	}
+	if err := h.Push(context.Background(), msg); err != nil {
+		t.Fatalf("happy Push error: %v", err)
+	}
+	if len(sentArgs) != 2 {
+		t.Fatalf("send-keys calls = %d, want 2: %v", len(sentArgs), sentArgs)
+	}
+	gotText := sentArgs[0][len(sentArgs[0])-1]
+	if strings.ContainsAny(gotText, "\r\n") {
+		t.Fatalf("wake text must be single line: %q", gotText)
+	}
+	if strings.Contains(gotText, "SECRET_UNTRUSTED_BODY") {
+		t.Fatalf("wake text must not embed untrusted body: %q", gotText)
+	}
+	if !strings.Contains(gotText, `thread_id="thr_abc"`) || !strings.Contains(gotText, `get_thread`) || !strings.Contains(gotText, `send_message`) {
+		t.Fatalf("wake text missing routing instructions: %q", gotText)
+	}
+	if sentArgs[1][len(sentArgs[1])-1] != "Enter" {
+		t.Fatalf("second send-keys = %v, want Enter", sentArgs[1])
+	}
+
+	// Enter failure followed by retry: attempt 1 leaves exact wake text in the
+	// wrapped prompt box; attempt 2 submits Enter only without retyping.
+	sentArgs = nil
+	enterErr = errors.New("enter failed")
+	retryMsg := bus.Message{ID: "msg_retry", From: "ceo", ThreadID: "thr_retry"}
+	if err := h.Push(context.Background(), retryMsg); err == nil {
+		t.Fatal("Push should fail when Enter fails")
+	}
+	if len(sentArgs) != 2 {
+		t.Fatalf("attempt 1 send-keys calls = %d, want 2", len(sentArgs))
+	}
+	wake := antigravityWakeText(retryMsg)
+	mid := len(wake) / 2
+	capturedPane = strings.Join([]string{
+		rule,
+		"> " + wake[:mid],
+		"  " + wake[mid:],
+		rule,
+		"   auto · Gemini 4 Neon · high",
+	}, "\n")
+	sentArgs = nil
+	enterErr = nil
+	if err := h.Push(context.Background(), retryMsg); err != nil {
+		t.Fatalf("retry Push error: %v", err)
+	}
+	if len(sentArgs) != 1 || sentArgs[0][len(sentArgs[0])-1] != "Enter" {
+		t.Fatalf("retry should send only Enter, got: %v", sentArgs)
+	}
+
+	// Cancellation during delay after literal send still finishes Enter so text
+	// is not left stranded in the prompt buffer.
+	capturedPane = idleEmptyPane
+	sentArgs = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	onLiteral = cancel
+	tmuxEnterDelay = 10 * time.Millisecond
+	if err := h.Push(ctx, bus.Message{ID: "msg_cancel", From: "ceo", ThreadID: "thr_cancel"}); err != nil {
+		t.Fatalf("post-literal cancel should still submit Enter cleanly, got: %v", err)
+	}
+	onLiteral = nil
+	if len(sentArgs) != 2 || sentArgs[1][len(sentArgs[1])-1] != "Enter" {
+		t.Fatalf("post-literal cancel calls = %v, want literal + Enter", sentArgs)
 	}
 }
